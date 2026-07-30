@@ -1,0 +1,37 @@
+{
+  "listen_addr": "127.0.0.1:8081",
+  "rpc_urls": [
+    "https://ethereum-rpc.publicnode.com",
+    "https://eth.drpc.org"
+  ],
+  "twap_window_secs": 300,
+  "tick_secs": 1,
+  "fast_staleness_secs": 10,
+  "max_spread_pct": 1.5,
+  "feed_allowed_addresses": [],
+  "assets": {
+    "ETH": {
+      "coinbase_product": "ETH-USD",
+      "pyth_id": "0xff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace",
+      "chainlink_feed": "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419",
+      "chainlink_heartbeat_secs": 3900
+    },
+    "LINK": {
+      "coinbase_product": "LINK-USD",
+      "pyth_id": "0x8ac0c70fff57e9aefdf5edf44b51d62c2d433653cbb2cf5cc06bb115af04d221",
+      "chainlink_feed": "0x2c1d072e956AFFC0D435Cb7AC38EF18d24d9127c",
+      "chainlink_heartbeat_secs": 3900
+    },
+    "USDC": {
+      "pyth_id": "0xeaa020c61cc479712813461ce153894a96a6c00b21ed0cfc2798d1f9a9e9c94a",
+      "chainlink_feed": "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6",
+      "chainlink_heartbeat_secs": 87300
+    },
+    "USDT": {
+      "coinbase_product": "USDT-USD",
+      "pyth_id": "0x2b89b9dc8fdf9f34709a5b106b472f0f39bb6ca9ce04b0fd7f2e971688e2e53b",
+      "chainlink_feed": "0x3E7d1eAB13ad0104d2750B8863b489D65364e32D",
+      "chainlink_heartbeat_secs": 87300
+    }
+  }
+}
