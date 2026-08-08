@@ -1,7 +1,15 @@
-//! EIP-191 personal_sign verification for /feed subscriptions.
+//! EIP-191 personal_sign: verification for /feed subscriptions, signing for
+//! /quote executable quotes.
 
-use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
 use sha3::{Digest, Keccak256};
+
+fn eip191_digest(message: &str) -> Keccak256 {
+    Keccak256::new_with_prefix(format!(
+        "\x19Ethereum Signed Message:\n{}{message}",
+        message.len()
+    ))
+}
 
 /// Recover the lowercase 0x-address that personal_sign'ed `message`.
 /// `signature` is the 65-byte r||s||v hex string wallets produce.
@@ -17,13 +25,30 @@ pub fn recover_eip191(message: &str, signature: &str) -> Result<String, String> 
     };
     let recid = RecoveryId::try_from(v).map_err(|e| e.to_string())?;
     let sig = Signature::from_slice(&sig[..64]).map_err(|e| format!("bad signature: {e}"))?;
-    let digest = Keccak256::new_with_prefix(format!(
-        "\x19Ethereum Signed Message:\n{}{message}",
-        message.len()
-    ));
-    let key = VerifyingKey::recover_from_digest(digest, &sig, recid)
+    let key = VerifyingKey::recover_from_digest(eip191_digest(message), &sig, recid)
         .map_err(|e| format!("recovery failed: {e}"))?;
     Ok(address_of(&key))
+}
+
+/// personal_sign `message`, returning the 65-byte r||s||v hex signature
+/// (v = 27/28) that `recover_eip191` accepts.
+pub fn sign_eip191(key: &SigningKey, message: &str) -> String {
+    let (sig, recid) = key
+        .sign_digest_recoverable(eip191_digest(message))
+        .expect("signing cannot fail with a valid key");
+    let mut bytes = sig.to_bytes().to_vec();
+    bytes.push(recid.to_byte() + 27);
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("0x{hex}")
+}
+
+/// Parse a 32-byte hex private key (with or without 0x) into a signing key,
+/// returning it with its lowercase 0x-address.
+pub fn parse_signing_key(hex: &str) -> Result<(SigningKey, String), String> {
+    let bytes = hex_decode(hex.trim_start_matches("0x"))?;
+    let key = SigningKey::from_slice(&bytes).map_err(|e| format!("bad signing key: {e}"))?;
+    let address = address_of(key.verifying_key());
+    Ok((key, address))
 }
 
 fn address_of(key: &VerifyingKey) -> String {
@@ -47,7 +72,25 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use k256::ecdsa::SigningKey;
+
+    #[test]
+    fn sign_then_recover_roundtrips() {
+        let (key, address) = parse_signing_key(&"07".repeat(32)).unwrap();
+        let message = "kage-quote:ETH:USDC:1:3200.5:1786200000";
+        let sig = sign_eip191(&key, message);
+        assert_eq!(recover_eip191(message, &sig).unwrap(), address);
+        // Tampered payload must not recover to the signer.
+        assert_ne!(
+            recover_eip191("kage-quote:ETH:USDC:1:9999:1786200000", &sig).ok(),
+            Some(address)
+        );
+    }
+
+    #[test]
+    fn rejects_bad_signing_key() {
+        assert!(parse_signing_key("1234").is_err());
+        assert!(parse_signing_key(&"00".repeat(32)).is_err()); // zero is not a valid scalar
+    }
 
     #[test]
     fn recovers_signer_address() {

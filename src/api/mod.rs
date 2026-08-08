@@ -3,6 +3,8 @@ pub mod dto;
 pub mod error;
 mod handlers;
 
+pub use auth::parse_signing_key;
+
 use axum::{
     routing::{get, post},
     Router,

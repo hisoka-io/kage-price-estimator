@@ -8,6 +8,8 @@
   "fast_staleness_secs": 10,
   "max_spread_pct": 1.5,
   "pyth_max_confidence_pct": 0.5,
+  "quote_ttl_secs": 5,
+  "fee_pct": 0.0,
   "feed_allowed_addresses": [],
   "assets": {
     "ETH": {

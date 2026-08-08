@@ -57,13 +57,21 @@ EIP-191 signature recovers to the claimed address, and that address is in
 
 ## Equations
 
-**Quote** (`GET /quote?from=A&to=B&amount=x`), off the latest spot prices:
+**Quote** (`GET /quote?from=A&to=B&amount=x`): a signed executable quote off
+the latest spot prices —
 
 ```
 price      = spot(A/USD) / spot(B/USD)
-amount_out = x × price
+amount_out = x × price × (1 − fee_pct / 100)
+expires_at = now + quote_ttl_secs
+payload    = "kage-quote:<FROM>:<TO>:<amount_in>:<amount_out>:<expires_at>"
 ```
 
+signed EIP-191 with the key in `KAGE_PRICING_QUOTE_SIGNING_KEY` (env only,
+never the config file; unset → 503). Verifiers recover the signer from the
+**exact `payload` bytes** and parse the terms from it — never reconstruct the
+string. Keep `quote_ttl_secs` ≤ `fast_staleness_secs`: a quote must not
+outlive the data it was priced on. Every quote is logged at `info`.
 `amount` must be finite and > 0; a non-finite `amount_out` is rejected.
 
 **Chainlink decode**: `latestRoundData()` answer is `int256`:

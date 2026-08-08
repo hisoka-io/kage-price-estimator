@@ -35,6 +35,9 @@ pub struct AppState {
     pub cfg: Arc<Config>,
     pub spots: Spots,
     pub feed: FeedTx,
+    /// Key for signing /quote payloads (from KAGE_PRICING_QUOTE_SIGNING_KEY);
+    /// None means /quote returns 503. Kept out of Config so key material never hits Debug output.
+    pub signer: Option<Arc<k256::ecdsa::SigningKey>>,
 }
 
 pub fn now() -> u64 {

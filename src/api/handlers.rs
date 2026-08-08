@@ -65,33 +65,52 @@ fn spot_usd(
         .ok_or_else(|| ApiError::Unavailable(format!("no fresh price for {asset}")))
 }
 
-/// Cross-rate quote off the in-memory USD spots: amount_out = amount *
-/// spot(from/USD) / spot(to/USD). No network I/O at request time.
+/// Executable quote off the in-memory USD spots: cross rate spot(from/USD) /
+/// spot(to/USD), fee applied, short expiry, EIP-191 signed by the server key
+/// so the orderbook can verify it came from us. The signature covers the
+/// exact `payload` string in the response. No network I/O at request time.
 pub async fn quote(
     State(state): State<AppState>,
     Query(p): Query<QuoteParams>,
 ) -> Result<Json<QuoteResponse>, ApiError> {
+    let signer = state
+        .signer
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable("quote signing not configured".into()))?;
     if !(p.amount.is_finite() && p.amount > 0.0) {
         return Err(ApiError::BadRequest("amount must be > 0".into()));
     }
     let (from, to) = (p.from.to_uppercase(), p.to.to_uppercase());
     let now = now();
-    let spots = state
-        .spots
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    let price = spot_usd(&state.cfg, &spots, &from, now)? / spot_usd(&state.cfg, &spots, &to, now)?;
-    let amount_out = p.amount * price;
+    let price = {
+        let spots = state
+            .spots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        spot_usd(&state.cfg, &spots, &from, now)? / spot_usd(&state.cfg, &spots, &to, now)?
+    };
+    let amount_out = p.amount * price * (1.0 - state.cfg.fee_pct / 100.0);
     // f64 overflow serializes as JSON null; reject instead of 200-with-null.
     if !amount_out.is_finite() {
         return Err(ApiError::BadRequest("amount too large".into()));
     }
+    let expires_at = now + state.cfg.quote_ttl_secs;
+    let payload = format!(
+        "kage-quote:{from}:{to}:{amount_in}:{amount_out}:{expires_at}",
+        amount_in = p.amount
+    );
+    let signature = auth::sign_eip191(signer, &payload);
+    // Every quote is a signed commitment; keep the audit trail.
+    tracing::info!(from, to, amount_in = p.amount, amount_out, expires_at, "quote");
     Ok(Json(QuoteResponse {
         from,
         to,
         price,
+        amount_in: p.amount,
         amount_out,
+        expires_at,
+        payload,
+        signature,
     }))
 }
 
@@ -193,6 +212,7 @@ mod tests {
             cfg: Arc::new(cfg),
             spots: Default::default(),
             feed: tokio::sync::broadcast::channel(8).0,
+            signer: None,
         };
 
         let (status, _) = healthz(State(state.clone())).await;
@@ -205,5 +225,52 @@ mod tests {
             .insert("ETH".into(), (now(), 3200.0));
         let (status, _) = healthz(State(state)).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn quote_signs_verifiable_payload() {
+        let mut cfg = Config {
+            fee_pct: 0.1,
+            ..Default::default()
+        };
+        cfg.assets.insert("ETH".into(), Default::default());
+        cfg.assets.insert("USDC".into(), Default::default());
+        let (key, address) = auth::parse_signing_key(&"07".repeat(32)).unwrap();
+        let state = AppState {
+            cfg: Arc::new(cfg),
+            spots: Default::default(),
+            feed: tokio::sync::broadcast::channel(8).0,
+            signer: Some(Arc::new(key)),
+        };
+        {
+            let mut spots = state.spots.write().unwrap();
+            spots.insert("ETH".into(), (now(), 3200.0));
+            spots.insert("USDC".into(), (now(), 1.0));
+        }
+        let p = QuoteParams {
+            from: "eth".into(),
+            to: "usdc".into(),
+            amount: 2.0,
+        };
+
+        let q = quote(State(state.clone()), Query(p)).await.unwrap().0;
+        assert_eq!(q.amount_out, 2.0 * 3200.0 * 0.999); // fee applied
+        assert!(q.expires_at > now() && q.expires_at <= now() + 5);
+        // The orderbook's check: recover the signer from the exact payload.
+        assert_eq!(auth::recover_eip191(&q.payload, &q.signature).unwrap(), address);
+        assert_eq!(
+            q.payload,
+            format!("kage-quote:ETH:USDC:2:{}:{}", q.amount_out, q.expires_at)
+        );
+
+        // No key configured -> unavailable, never unsigned.
+        let mut no_key = state;
+        no_key.signer = None;
+        let p = QuoteParams {
+            from: "eth".into(),
+            to: "usdc".into(),
+            amount: 2.0,
+        };
+        assert!(quote(State(no_key), Query(p)).await.is_err());
     }
 }

@@ -17,6 +17,11 @@ pub struct Config {
     pub max_spread_pct: f64,
     /// Reject Pyth samples whose confidence interval exceeds this % of the price.
     pub pyth_max_confidence_pct: f64,
+    /// How long a signed quote is executable. Keep <= fast_staleness_secs:
+    /// a quote must not outlive the data it was priced on.
+    pub quote_ttl_secs: u64,
+    /// Solver fee/spread (%) deducted from quote amount_out.
+    pub fee_pct: f64,
     /// Assets by symbol (ETH, WBTC, ...); prices are asset/USD, cross-rates computed at quote time.
     pub assets: BTreeMap<String, AssetConfig>,
     /// EOA addresses allowed to subscribe to /feed; empty = any valid signer.
@@ -60,6 +65,8 @@ impl Default for Config {
             fast_staleness_secs: 10,
             max_spread_pct: 1.5,
             pyth_max_confidence_pct: 0.5,
+            quote_ttl_secs: 5,
+            fee_pct: 0.0,
             assets: BTreeMap::new(),
             feed_allowed_addresses: Vec::new(),
         }
@@ -88,6 +95,8 @@ pub enum ConfigError {
     MissingRpcUrl(String),
     #[error("{0} must be > 0")]
     ZeroInterval(&'static str),
+    #[error("fee_pct must be in [0, 100)")]
+    BadFee,
 }
 
 impl Config {
@@ -131,10 +140,14 @@ impl Config {
         for (name, value) in [
             ("tick_secs", self.tick_secs),
             ("fast_staleness_secs", self.fast_staleness_secs),
+            ("quote_ttl_secs", self.quote_ttl_secs),
         ] {
             if value == 0 {
                 return Err(ConfigError::ZeroInterval(name));
             }
+        }
+        if !(0.0..100.0).contains(&self.fee_pct) {
+            return Err(ConfigError::BadFee);
         }
         for (symbol, asset) in &self.assets {
             if asset.source_count() < 2 {
