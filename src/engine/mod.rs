@@ -1,6 +1,7 @@
 //! Every tick: take the latest non-stale sample per source, apply the quorum
-//! matrix (3 -> median, 2 -> midpoint + spread gate, <=1 -> unavailable), and
-//! publish the result as the asset's current spot price.
+//! matrix (median, published only when corroborated by a second source within
+//! the spread bound; <=1 source -> unavailable), and publish the result as
+//! the asset's current spot price.
 
 pub mod quorum;
 

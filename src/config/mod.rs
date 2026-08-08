@@ -12,7 +12,8 @@ pub struct Config {
     pub tick_secs: u64,
     /// Staleness bound for Coinbase/Pyth; Chainlink uses per-feed `chainlink_heartbeat_secs`.
     pub fast_staleness_secs: u64,
-    /// Max disagreement (%) tolerated between exactly 2 live sources; keep >= 2x the widest Chainlink deviation threshold.
+    /// Max spread (%) within which two sources count as agreeing; the median is only published
+    /// when a second source agrees with it. Keep >= 2x the widest Chainlink deviation threshold.
     pub max_spread_pct: f64,
     /// Assets by symbol (ETH, WBTC, ...); prices are asset/USD, cross-rates computed at quote time.
     pub assets: BTreeMap<String, AssetConfig>,

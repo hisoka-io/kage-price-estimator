@@ -25,13 +25,19 @@ are clamped to `now` at ingestion, so nothing can stay fresh forever.
 
 **A price is valid** (accepted at ingestion) iff it is finite and `> 0`.
 
-**Quorum** over the n fresh samples for an asset:
+**Quorum** over the n fresh samples for an asset, where two prices *agree*
+iff `spread ≤ max_spread_pct` with `spread = (hi − lo) / midpoint × 100`.
+Invariant: a published price is always corroborated by a second source.
 
-| n       | spot price                                                                                                        |
-| ------- | ----------------------------------------------------------------------------------------------------------------- |
-| odd ≥ 3 | median                                                                                                            |
-| even    | midpoint of the two middle prices, only if `spread ≤ max_spread_pct`, where `spread = (hi − lo) / midpoint × 100` |
-| ≤ 1     | none — tick skipped, never quote off a single source                                                              |
+| n       | spot price                                                                     |
+| ------- | ------------------------------------------------------------------------------ |
+| odd ≥ 3 | median, only if an adjacent (sorted) neighbor agrees with it                   |
+| even    | midpoint of the two middle prices, only if they agree                          |
+| ≤ 1     | none — tick skipped, never quote off a single source                           |
+
+A median no other source agrees with (e.g. `[3200, 3500, 3800]`) is rejected:
+the tick is skipped, the last published spot ages out, and the asset goes
+stale (503 / healthz) rather than serving an uncorroborated price.
 
 **A quote is served** iff both assets are configured and each has a fresh
 spot price; otherwise 400 (unknown asset) or 503 (stale).
