@@ -18,16 +18,20 @@ struct RpcResponse {
 }
 
 pub async fn poll(cfg: Arc<Config>, latest: Latest, client: reqwest::Client) {
-    let feeds: Vec<(String, String)> = cfg
+    let feeds: Vec<(String, String, u32)> = cfg
         .assets
         .iter()
-        .filter_map(|(asset, a)| a.chainlink_feed.clone().map(|f| (asset.clone(), f)))
+        .filter_map(|(asset, a)| {
+            a.chainlink_feed
+                .clone()
+                .map(|f| (asset.clone(), f, a.chainlink_decimals.unwrap_or(8)))
+        })
         .collect();
     if feeds.is_empty() || cfg.rpc_urls.is_empty() {
         return; // validate() guarantees feeds always come with rpc_urls
     }
     loop {
-        for (asset, feed) in &feeds {
+        for (asset, feed, decimals) in &feeds {
             let body = serde_json::json!({
                 "jsonrpc": "2.0", "id": 1, "method": "eth_call",
                 "params": [{"to": feed, "data": "0xfeaf968c"}, "latest"],
@@ -35,7 +39,7 @@ pub async fn poll(cfg: Arc<Config>, latest: Latest, client: reqwest::Client) {
             // Try each RPC in order until one yields a decodable answer.
             let mut done = false;
             for rpc_url in &cfg.rpc_urls {
-                match eth_call(&client, rpc_url, &body).await {
+                match eth_call(&client, rpc_url, &body, *decimals).await {
                     Ok((price, updated_at)) => {
                         record(&latest, asset, Source::Chainlink, price, updated_at);
                         done = true;
@@ -56,6 +60,7 @@ async fn eth_call(
     client: &reqwest::Client,
     rpc_url: &str,
     body: &serde_json::Value,
+    decimals: u32,
 ) -> Result<(f64, u64), String> {
     let resp = client
         .post(rpc_url)
@@ -70,16 +75,17 @@ async fn eth_call(
     match rpc {
         RpcResponse {
             result: Some(hex), ..
-        } => decode_latest_round_data(&hex).ok_or_else(|| format!("undecodable result {hex:?}")),
+        } => decode_latest_round_data(&hex, decimals)
+            .ok_or_else(|| format!("invalid round data {hex:?}")),
         RpcResponse { error, .. } => Err(format!("rpc error: {error:?}")),
     }
 }
 
-/// Decode latestRoundData(): 5 x 32-byte words; answer is word 1, updatedAt
-/// word 3. Answers fit in the low 16 bytes of their word for any real price.
-// ponytail: assumes 8 decimals (true for all Chainlink USD feeds); read
-// decimals() per feed if a non-USD feed ever gets configured.
-fn decode_latest_round_data(hex: &str) -> Option<(f64, u64)> {
+/// Decode and validate latestRoundData(): 5 x 32-byte words — roundId,
+/// answer, startedAt, updatedAt, answeredInRound. Rejects incomplete rounds
+/// (updatedAt = 0) and answers carried over from a stale round
+/// (answeredInRound < roundId).
+fn decode_latest_round_data(hex: &str, decimals: u32) -> Option<(f64, u64)> {
     let hex = hex.strip_prefix("0x")?;
     if hex.len() < 5 * 64 {
         return None;
@@ -92,30 +98,48 @@ fn decode_latest_round_data(hex: &str) -> Option<(f64, u64)> {
     }
     let answer = u128::from_str_radix(&word(1)[32..], 16).ok()?;
     let updated_at = u64::from_str_radix(&word(3)[48..], 16).ok()?;
-    Some((answer as f64 / 1e8, updated_at))
+    if updated_at == 0 {
+        return None;
+    }
+    // roundId and answeredInRound are uint80; the low 16 bytes hold them.
+    let round_id = u128::from_str_radix(&word(0)[32..], 16).ok()?;
+    let answered_in_round = u128::from_str_radix(&word(4)[32..], 16).ok()?;
+    if answered_in_round < round_id {
+        return None;
+    }
+    Some((answer as f64 / 10f64.powi(decimals as i32), updated_at))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn round(round_id: u64, answer: u128, updated_at: u64, answered_in: u64) -> String {
+        format!(
+            "0x{:064x}{:064x}{:064x}{:064x}{:064x}",
+            round_id, answer, 0u64, updated_at, answered_in
+        )
+    }
+
     #[test]
     fn decodes_latest_round_data() {
-        // roundId=1, answer=320050000000 (3200.50), startedAt=0,
-        // updatedAt=1718000000, answeredInRound=1
-        let hex = format!(
-            "0x{:064x}{:064x}{:064x}{:064x}{:064x}",
-            1u64, 320050000000u128, 0u64, 1718000000u64, 1u64
-        );
-        let (price, ts) = decode_latest_round_data(&hex).unwrap();
+        let hex = round(1, 320050000000, 1718000000, 1); // 3200.50 @ 8 decimals
+        let (price, ts) = decode_latest_round_data(&hex, 8).unwrap();
         assert!((price - 3200.50).abs() < 1e-9);
         assert_eq!(ts, 1718000000);
     }
 
     #[test]
+    fn scales_by_configured_decimals() {
+        let hex = round(1, 320050000000, 1718000000, 1);
+        let (price, _) = decode_latest_round_data(&hex, 10).unwrap();
+        assert!((price - 32.0050).abs() < 1e-9);
+    }
+
+    #[test]
     fn rejects_short_or_garbage() {
-        assert!(decode_latest_round_data("0x1234").is_none());
-        assert!(decode_latest_round_data(&"zz".repeat(160)).is_none());
+        assert!(decode_latest_round_data("0x1234", 8).is_none());
+        assert!(decode_latest_round_data(&"zz".repeat(160), 8).is_none());
     }
 
     #[test]
@@ -129,6 +153,14 @@ mod tests {
             1718000000u64,
             1u64
         );
-        assert!(decode_latest_round_data(&hex).is_none());
+        assert!(decode_latest_round_data(&hex, 8).is_none());
+    }
+
+    #[test]
+    fn rejects_incomplete_or_stale_round() {
+        // updatedAt = 0: round not complete yet.
+        assert!(decode_latest_round_data(&round(1, 320050000000, 0, 1), 8).is_none());
+        // answeredInRound < roundId: answer carried over from an old round.
+        assert!(decode_latest_round_data(&round(5, 320050000000, 1718000000, 4), 8).is_none());
     }
 }

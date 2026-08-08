@@ -24,6 +24,12 @@ where the bound is `fast_staleness_secs` for Coinbase/Pyth and the per-feed
 are clamped to `now` at ingestion, so nothing can stay fresh forever.
 
 **A price is valid** (accepted at ingestion) iff it is finite and `> 0`.
+Additionally per source:
+
+- **Pyth**: rejected if its confidence interval exceeds
+  `pyth_max_confidence_pct` of the price — fresh but uncertain is still junk.
+- **Chainlink**: rejected if the round is incomplete (`updatedAt = 0`) or the
+  answer was carried over from a stale round (`answeredInRound < roundId`).
 
 **Quorum** over the n fresh samples for an asset, where two prices *agree*
 iff `spread ≤ max_spread_pct` with `spread = (hi − lo) / midpoint × 100`.
@@ -60,11 +66,13 @@ amount_out = x × price
 
 `amount` must be finite and > 0; a non-finite `amount_out` is rejected.
 
-**Chainlink decode**: `latestRoundData()` answer is `int256` with 8 decimals:
+**Chainlink decode**: `latestRoundData()` answer is `int256`:
 
 ```
-price = answer / 1e8        (rejected if answer < 0 or ≥ 2^128)
+price = answer / 10^chainlink_decimals        (rejected if answer < 0 or ≥ 2^128)
 ```
+
+`chainlink_decimals` defaults to 8 (all Chainlink USD feeds).
 
 **Pyth decode**:
 

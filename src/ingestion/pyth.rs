@@ -24,8 +24,17 @@ struct HermesFeed {
 #[derive(Deserialize)]
 struct HermesPrice {
     price: String,
+    conf: String,
     expo: i32,
     publish_time: u64,
+}
+
+/// Pyth's confidence interval as a % of the price; both share the same expo,
+/// so the ratio needs no scaling. Unparseable conf counts as infinitely wide.
+fn confidence_pct(raw_price: f64, raw_conf: &str) -> f64 {
+    raw_conf
+        .parse::<f64>()
+        .map_or(f64::INFINITY, |c| c / raw_price.abs() * 100.0)
 }
 
 pub async fn poll(cfg: Arc<Config>, latest: Latest, client: reqwest::Client) {
@@ -50,6 +59,13 @@ pub async fn poll(cfg: Arc<Config>, latest: Latest, client: reqwest::Client) {
                     let key = feed.id.trim_start_matches("0x").to_lowercase();
                     match (ids.get(&key), feed.price.price.parse::<f64>()) {
                         (Some(asset), Ok(raw)) => {
+                            // A price with a wide confidence band is fresh but
+                            // untrustworthy; drop it before it reaches quorum.
+                            let conf_pct = confidence_pct(raw, &feed.price.conf);
+                            if conf_pct > cfg.pyth_max_confidence_pct {
+                                tracing::warn!(asset, conf_pct, "pyth: confidence too wide");
+                                continue;
+                            }
                             let price = raw * 10f64.powi(feed.price.expo);
                             record(&latest, asset, Source::Pyth, price, feed.price.publish_time);
                         }
@@ -77,4 +93,19 @@ async fn fetch_feeds(
         .error_for_status()
         .map_err(|e| format!("http error: {e}"))?;
     resp.json().await.map_err(|e| format!("bad body: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::confidence_pct;
+
+    #[test]
+    fn confidence_is_expo_free_ratio() {
+        // price 3500, conf 3 (same expo) -> ~0.086%
+        assert!((confidence_pct(350000000000.0, "300000000") - 0.0857).abs() < 1e-3);
+        // conf 150 -> ~4.3%, would be rejected at any sane bound
+        assert!(confidence_pct(350000000000.0, "15000000000") > 4.0);
+        // garbage conf is infinitely wide
+        assert_eq!(confidence_pct(3500.0, "nope"), f64::INFINITY);
+    }
 }

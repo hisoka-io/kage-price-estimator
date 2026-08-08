@@ -15,6 +15,8 @@ pub struct Config {
     /// Max spread (%) within which two sources count as agreeing; the median is only published
     /// when a second source agrees with it. Keep >= 2x the widest Chainlink deviation threshold.
     pub max_spread_pct: f64,
+    /// Reject Pyth samples whose confidence interval exceeds this % of the price.
+    pub pyth_max_confidence_pct: f64,
     /// Assets by symbol (ETH, WBTC, ...); prices are asset/USD, cross-rates computed at quote time.
     pub assets: BTreeMap<String, AssetConfig>,
     /// EOA addresses allowed to subscribe to /feed; empty = any valid signer.
@@ -30,6 +32,8 @@ pub struct AssetConfig {
     pub pyth_id: Option<String>,
     /// Chainlink aggregator address on the `rpc_url` chain.
     pub chainlink_feed: Option<String>,
+    /// The feed's decimals(); defaults to 8 (all Chainlink USD feeds).
+    pub chainlink_decimals: Option<u32>,
     /// Feed heartbeat + slack; staleness bound for this Chainlink feed.
     pub chainlink_heartbeat_secs: Option<u64>,
 }
@@ -55,6 +59,7 @@ impl Default for Config {
             tick_secs: 1,
             fast_staleness_secs: 10,
             max_spread_pct: 1.5,
+            pyth_max_confidence_pct: 0.5,
             assets: BTreeMap::new(),
             feed_allowed_addresses: Vec::new(),
         }

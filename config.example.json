@@ -7,6 +7,7 @@
   "tick_secs": 1,
   "fast_staleness_secs": 10,
   "max_spread_pct": 1.5,
+  "pyth_max_confidence_pct": 0.5,
   "feed_allowed_addresses": [],
   "assets": {
     "ETH": {
