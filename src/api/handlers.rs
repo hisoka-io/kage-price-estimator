@@ -101,7 +101,14 @@ pub async fn quote(
     );
     let signature = auth::sign_eip191(signer, &payload);
     // Every quote is a signed commitment; keep the audit trail.
-    tracing::info!(from, to, amount_in = p.amount, amount_out, expires_at, "quote");
+    tracing::info!(
+        from,
+        to,
+        amount_in = p.amount,
+        amount_out,
+        expires_at,
+        "quote"
+    );
     Ok(Json(QuoteResponse {
         from,
         to,
@@ -257,7 +264,10 @@ mod tests {
         assert_eq!(q.amount_out, 2.0 * 3200.0 * 0.999); // fee applied
         assert!(q.expires_at > now() && q.expires_at <= now() + 5);
         // The orderbook's check: recover the signer from the exact payload.
-        assert_eq!(auth::recover_eip191(&q.payload, &q.signature).unwrap(), address);
+        assert_eq!(
+            auth::recover_eip191(&q.payload, &q.signature).unwrap(),
+            address
+        );
         assert_eq!(
             q.payload,
             format!("kage-quote:ETH:USDC:2:{}:{}", q.amount_out, q.expires_at)
