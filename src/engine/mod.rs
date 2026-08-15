@@ -9,12 +9,13 @@ use std::{sync::Arc, time::Duration};
 
 use crate::{
     config::Config,
-    domain::{now, FeedTx, Latest, Source, Spots, Tick},
+    domain::{now, now_ms, FeedTx, Latest, Source, Spot, Spots, Tick},
 };
 
 pub fn spawn_aggregator(cfg: Arc<Config>, latest: Latest, spots: Spots, feed: FeedTx) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(cfg.tick_secs));
+        let mut sequence = 0_u64;
         loop {
             tick.tick().await;
             let ts = now();
@@ -40,16 +41,23 @@ pub fn spawn_aggregator(cfg: Arc<Config>, latest: Latest, spots: Spots, feed: Fe
                 };
                 match quorum::median_spot(&live, cfg.max_spread_pct) {
                     Some(price) => {
+                        sequence = sequence.checked_add(1).expect("price sequence overflow");
+                        let observed_at_ms = now_ms();
+                        let Some(spot) = Spot::new(price, observed_at_ms, sequence) else {
+                            tracing::warn!(asset, price, "spot cannot be encoded, skipping tick");
+                            continue;
+                        };
                         tracing::debug!(asset, price, sources = live.len(), "spot");
                         spots
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(asset.clone(), (ts, price));
+                            .insert(asset.clone(), spot.clone());
                         // No subscribers is fine; ignore the send error.
                         let _ = feed.send(Tick {
                             asset: asset.clone(),
-                            price,
-                            ts,
+                            price_e18: spot.price_e18,
+                            observed_at_ms,
+                            sequence,
                         });
                     }
                     None => {

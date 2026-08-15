@@ -55,6 +55,20 @@ the signed message is `kage-feed:<unix_ts>` with `|now − ts| ≤ 300`, the
 EIP-191 signature recovers to the claimed address, and that address is in
 `feed_allowed_addresses` (empty list = anyone).
 
+The initial `snapshot` and subsequent `tick` events publish fixed-point USD
+prices. `price_e18` is a decimal string with 18 implied decimals, normalized
+from the aggregated price at 8-decimal precision. `sequence` increases for
+every published asset tick.
+
+```json
+{
+  "asset": "ETH",
+  "price_e18": "3200125000000000000000",
+  "observed_at_ms": 1786812345000,
+  "sequence": 1024
+}
+```
+
 ## Equations
 
 **Quote** (`GET /quote?from=A&to=B&amount=x`): a signed executable quote off

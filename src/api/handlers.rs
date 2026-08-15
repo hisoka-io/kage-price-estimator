@@ -13,7 +13,7 @@ use super::{
     dto::{FeedParams, QuoteParams, QuoteResponse},
     error::ApiError,
 };
-use crate::domain::{now, AppState};
+use crate::domain::{now, now_ms, AppState, Spot};
 
 /// Signed messages older (or further in the future) than this are rejected.
 const FEED_MESSAGE_MAX_AGE_SECS: u64 = 300;
@@ -21,7 +21,7 @@ const FEED_MESSAGE_MAX_AGE_SECS: u64 = 300;
 /// Ok only when every configured asset has a fresh price; catches dead
 /// pollers and a dead aggregator.
 pub async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
-    let now = now();
+    let current_ms = now_ms();
     let spots = state
         .spots
         .read()
@@ -31,9 +31,10 @@ pub async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<serde_j
         .assets
         .keys()
         .filter(|asset| {
-            !spots
-                .get(*asset)
-                .is_some_and(|(ts, _)| now.saturating_sub(*ts) <= state.cfg.fast_staleness_secs)
+            !spots.get(*asset).is_some_and(|spot| {
+                current_ms.saturating_sub(spot.observed_at_ms)
+                    <= state.cfg.fast_staleness_secs.saturating_mul(1_000)
+            })
         })
         .map(String::as_str)
         .collect();
@@ -51,17 +52,20 @@ pub async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<serde_j
 /// has gone stale (pollers down / quorum lost).
 fn spot_usd(
     cfg: &crate::config::Config,
-    spots: &std::collections::HashMap<String, (u64, f64)>,
+    spots: &std::collections::HashMap<String, Spot>,
     asset: &str,
-    now: u64,
+    now_ms: u64,
 ) -> Result<f64, ApiError> {
     if !cfg.assets.contains_key(asset) {
         return Err(ApiError::BadRequest(format!("unknown asset {asset}")));
     }
     spots
         .get(asset)
-        .filter(|(ts, _)| now.saturating_sub(*ts) <= cfg.fast_staleness_secs)
-        .map(|(_, price)| *price)
+        .filter(|spot| {
+            now_ms.saturating_sub(spot.observed_at_ms)
+                <= cfg.fast_staleness_secs.saturating_mul(1_000)
+        })
+        .map(|spot| spot.price)
         .ok_or_else(|| ApiError::Unavailable(format!("no fresh price for {asset}")))
 }
 
@@ -87,7 +91,9 @@ pub async fn quote(
             .spots
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        spot_usd(&state.cfg, &spots, &from, now)? / spot_usd(&state.cfg, &spots, &to, now)?
+        let current_ms = now_ms();
+        spot_usd(&state.cfg, &spots, &from, current_ms)?
+            / spot_usd(&state.cfg, &spots, &to, current_ms)?
     };
     let amount_out = p.amount * price * (1.0 - state.cfg.fee_pct / 100.0);
     // f64 overflow serializes as JSON null; reject instead of 200-with-null.
@@ -169,10 +175,13 @@ fn snapshot(state: &AppState, assets: &HashSet<String>) -> serde_json::Value {
     assets
         .iter()
         .map(|asset| {
-            let tick = spots.get(asset).map_or(
-                serde_json::Value::Null,
-                |(ts, price)| serde_json::json!({ "price": price, "ts": ts }),
-            );
+            let tick = spots.get(asset).map_or(serde_json::Value::Null, |spot| {
+                serde_json::json!({
+                    "price_e18": spot.price_e18,
+                    "observed_at_ms": spot.observed_at_ms,
+                    "sequence": spot.sequence,
+                })
+            });
             (asset.clone(), tick)
         })
         .collect::<serde_json::Map<_, _>>()
@@ -229,7 +238,7 @@ mod tests {
             .spots
             .write()
             .unwrap()
-            .insert("ETH".into(), (now(), 3200.0));
+            .insert("ETH".into(), Spot::new(3200.0, now_ms(), 1).unwrap());
         let (status, _) = healthz(State(state)).await;
         assert_eq!(status, StatusCode::OK);
     }
@@ -251,8 +260,9 @@ mod tests {
         };
         {
             let mut spots = state.spots.write().unwrap();
-            spots.insert("ETH".into(), (now(), 3200.0));
-            spots.insert("USDC".into(), (now(), 1.0));
+            let observed_at_ms = now_ms();
+            spots.insert("ETH".into(), Spot::new(3200.0, observed_at_ms, 1).unwrap());
+            spots.insert("USDC".into(), Spot::new(1.0, observed_at_ms, 2).unwrap());
         }
         let p = QuoteParams {
             from: "eth".into(),
