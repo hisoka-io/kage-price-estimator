@@ -1,7 +1,7 @@
 default: ci
 
 run:
-    cargo run
+    set -a; . ./.env; set +a; cargo run
 
 fmt:
     cargo fmt
