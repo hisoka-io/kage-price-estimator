@@ -24,8 +24,6 @@ pub struct Config {
     pub fee_pct: f64,
     /// Assets by symbol (ETH, WBTC, ...); prices are asset/USD, cross-rates computed at quote time.
     pub assets: BTreeMap<String, AssetConfig>,
-    /// EOA addresses allowed to subscribe to /feed; empty = any valid signer.
-    pub feed_allowed_addresses: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -68,7 +66,6 @@ impl Default for Config {
             quote_ttl_secs: 5,
             fee_pct: 0.0,
             assets: BTreeMap::new(),
-            feed_allowed_addresses: Vec::new(),
         }
     }
 }

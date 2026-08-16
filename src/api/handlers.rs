@@ -2,7 +2,7 @@ use std::{collections::HashSet, convert::Infallible};
 
 use axum::{
     extract::{Query, State},
-    http::StatusCode,
+    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
     response::sse::{Event, KeepAlive, Sse},
     Json,
 };
@@ -14,9 +14,6 @@ use super::{
     error::ApiError,
 };
 use crate::domain::{now, now_ms, AppState, Spot};
-
-/// Signed messages older (or further in the future) than this are rejected.
-const FEED_MESSAGE_MAX_AGE_SECS: u64 = 300;
 
 /// Ok only when every configured asset has a fresh price; catches dead
 /// pollers and a dead aggregator.
@@ -141,26 +138,20 @@ fn validate_assets(state: &AppState, assets: &[String]) -> Result<HashSet<String
     Ok(assets)
 }
 
-/// Check message freshness, recover the EIP-191 signer, and require it to
-/// match the claimed address (and the allowlist, when one is configured).
-fn authorize_feed(state: &AppState, p: &FeedParams) -> Result<(), ApiError> {
-    let ts: u64 = p
-        .message
-        .strip_prefix("kage-feed:")
-        .and_then(|t| t.parse().ok())
-        .ok_or_else(|| ApiError::BadRequest("message must be \"kage-feed:<unix_ts>\"".into()))?;
-    if now().abs_diff(ts) > FEED_MESSAGE_MAX_AGE_SECS {
-        return Err(ApiError::Unauthorized("message expired".into()));
-    }
-    let signer = auth::recover_eip191(&p.message, &p.signature).map_err(ApiError::BadRequest)?;
-    if !signer.eq_ignore_ascii_case(&p.address) {
-        return Err(ApiError::Unauthorized(
-            "signature does not match address".into(),
-        ));
-    }
-    let allow = &state.cfg.feed_allowed_addresses;
-    if !allow.is_empty() && !allow.iter().any(|a| a.eq_ignore_ascii_case(&signer)) {
-        return Err(ApiError::Unauthorized(format!("{signer} not allowed")));
+fn authorize_feed(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let expected = state
+        .feed_token
+        .as_deref()
+        .ok_or_else(|| ApiError::Unavailable("feed authentication not configured".into()))?;
+    let value = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiError::Unauthorized("missing bearer token".into()))?;
+    let (scheme, token) = value
+        .split_once(" ")
+        .ok_or_else(|| ApiError::Unauthorized("invalid bearer token".into()))?;
+    if !scheme.eq_ignore_ascii_case("bearer") || token != expected {
+        return Err(ApiError::Unauthorized("invalid bearer token".into()));
     }
     Ok(())
 }
@@ -188,14 +179,14 @@ fn snapshot(state: &AppState, assets: &HashSet<String>) -> serde_json::Value {
         .into()
 }
 
-/// Authenticated SSE subscription: verify the signed message, then stream a
-/// `snapshot` event followed by live `tick` events for the chosen assets.
+/// Authenticated SSE subscription with a snapshot followed by live ticks.
 pub async fn feed(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(p): Json<FeedParams>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    authorize_feed(&state, &headers)?;
     let assets = validate_assets(&state, &p.assets)?;
-    authorize_feed(&state, &p)?;
 
     let first = Event::default()
         .event("snapshot")
@@ -228,6 +219,7 @@ mod tests {
             cfg: Arc::new(cfg),
             spots: Default::default(),
             feed: tokio::sync::broadcast::channel(8).0,
+            feed_token: None,
             signer: None,
         };
 
@@ -243,6 +235,37 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
     }
 
+    #[test]
+    fn feed_requires_the_configured_bearer_token() {
+        let state = AppState {
+            cfg: Arc::new(Config::default()),
+            spots: Default::default(),
+            feed: tokio::sync::broadcast::channel(8).0,
+            feed_token: Some(Arc::<str>::from("secret")),
+            signer: None,
+        };
+        let mut headers = HeaderMap::new();
+
+        assert!(matches!(
+            authorize_feed(&state, &headers),
+            Err(ApiError::Unauthorized(_))
+        ));
+        headers.insert(AUTHORIZATION, "Bearer wrong".parse().unwrap());
+        assert!(matches!(
+            authorize_feed(&state, &headers),
+            Err(ApiError::Unauthorized(_))
+        ));
+        headers.insert(AUTHORIZATION, "Bearer secret".parse().unwrap());
+        assert!(authorize_feed(&state, &headers).is_ok());
+
+        let mut disabled = state;
+        disabled.feed_token = None;
+        assert!(matches!(
+            authorize_feed(&disabled, &headers),
+            Err(ApiError::Unavailable(_))
+        ));
+    }
+
     #[tokio::test]
     async fn quote_signs_verifiable_payload() {
         let mut cfg = Config {
@@ -256,6 +279,7 @@ mod tests {
             cfg: Arc::new(cfg),
             spots: Default::default(),
             feed: tokio::sync::broadcast::channel(8).0,
+            feed_token: None,
             signer: Some(Arc::new(key)),
         };
         {

@@ -50,10 +50,9 @@ spot price; otherwise 400 (unknown asset) or 503 (stale).
 
 **healthz is OK** iff every configured asset has a fresh spot price.
 
-**A /feed subscription is accepted** iff all requested assets are configured,
-the signed message is `kage-feed:<unix_ts>` with `|now − ts| ≤ 300`, the
-EIP-191 signature recovers to the claimed address, and that address is in
-`feed_allowed_addresses` (empty list = anyone).
+**A /feed subscription is accepted** iff all requested assets are configured
+and the request carries the bearer token configured in
+`KAGE_PRICING_FEED_TOKEN`. If the token is unset, `/feed` returns 503.
 
 The initial `snapshot` and subsequent `tick` events publish fixed-point USD
 prices. `price_e18` is a decimal string with 18 implied decimals, normalized
@@ -110,7 +109,8 @@ file (`KAGE_PRICING_CONFIG`) ← `KAGE_PRICING_*` env vars.
 ## Run
 
 ```
-KAGE_PRICING_CONFIG=config.example.json cargo run
+KAGE_PRICING_CONFIG=config.example.json \
+KAGE_PRICING_FEED_TOKEN=local-pricing-token cargo run
 curl 'localhost:8081/quote?from=ETH&to=USDC&amount=1'
-node scripts/subscribe.mjs ETH LINK      # SSE feed (needs: npm i ethers)
+FEED_TOKEN=local-pricing-token node scripts/subscribe.mjs ETH LINK
 ```

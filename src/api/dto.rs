@@ -9,13 +9,6 @@ pub struct QuoteParams {
 
 #[derive(Deserialize)]
 pub struct FeedParams {
-    /// EOA the client claims to be; must match the recovered signer.
-    pub address: String,
-    /// "kage-feed:<unix_ts>", personal_sign'ed by `address`.
-    pub message: String,
-    /// 65-byte r||s||v signature, hex.
-    pub signature: String,
-    /// Asset symbols to subscribe to; must all exist in config.
     pub assets: Vec<String>,
 }
 

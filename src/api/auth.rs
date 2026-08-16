@@ -1,7 +1,8 @@
-//! EIP-191 personal_sign: verification for /feed subscriptions, signing for
-//! /quote executable quotes.
+//! EIP-191 signing and recovery for executable quotes.
 
-use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
+#[cfg(test)]
+use k256::ecdsa::{RecoveryId, Signature};
+use k256::ecdsa::{SigningKey, VerifyingKey};
 use sha3::{Digest, Keccak256};
 
 fn eip191_digest(message: &str) -> Keccak256 {
@@ -13,6 +14,7 @@ fn eip191_digest(message: &str) -> Keccak256 {
 
 /// Recover the lowercase 0x-address that personal_sign'ed `message`.
 /// `signature` is the 65-byte r||s||v hex string wallets produce.
+#[cfg(test)]
 pub fn recover_eip191(message: &str, signature: &str) -> Result<String, String> {
     let sig = hex_decode(signature.trim_start_matches("0x"))?;
     if sig.len() != 65 {

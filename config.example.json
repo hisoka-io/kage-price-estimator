@@ -10,7 +10,6 @@
   "pyth_max_confidence_pct": 0.5,
   "quote_ttl_secs": 5,
   "fee_pct": 0.0,
-  "feed_allowed_addresses": [],
   "assets": {
     "ETH": {
       "coinbase_product": "ETH-USD",
