@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use super::record;
 use crate::{
-    config::Config,
+    config::OracleConfig,
     domain::{Latest, Source},
 };
 
@@ -17,7 +17,7 @@ struct RpcResponse {
     error: Option<serde_json::Value>,
 }
 
-pub async fn poll(cfg: Arc<Config>, latest: Latest, client: reqwest::Client) {
+pub async fn poll(cfg: Arc<OracleConfig>, latest: Latest, client: reqwest::Client) {
     let feeds: Vec<(String, String, u32)> = cfg
         .assets
         .iter()

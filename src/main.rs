@@ -1,11 +1,6 @@
 use std::sync::Arc;
 
-use kage_price_estimate::{
-    api,
-    config::Config,
-    domain::{AppState, Latest},
-    engine, ingestion,
-};
+use kage_price_estimate::{api, config::Config, domain::AppState, oracle::PricingOracle};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -32,20 +27,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if feed_token.is_none() {
         tracing::warn!("KAGE_PRICING_FEED_TOKEN not set; /feed will return 503");
     }
-    let (feed_tx, _) = tokio::sync::broadcast::channel(256);
+    let (pricing, pricing_runtime) = PricingOracle::start(Arc::new(cfg.oracle.clone()))?;
     let state = AppState {
         cfg: cfg.clone(),
-        spots: Default::default(),
-        feed: feed_tx.clone(),
+        spots: pricing.spots(),
+        feed: pricing.feed_sender(),
         feed_token,
         signer,
     };
-    let latest: Latest = Default::default();
-    ingestion::spawn_pollers(cfg.clone(), latest.clone());
-    engine::spawn_aggregator(cfg.clone(), latest, state.spots.clone(), feed_tx);
 
     let listener = tokio::net::TcpListener::bind(cfg.listen_addr).await?;
     tracing::info!(addr = %cfg.listen_addr, "kage-pricing listening");
-    axum::serve(listener, api::router(state)).await?;
+    let server = axum::serve(listener, api::router(state));
+    tokio::select! {
+        result = server => result?,
+        error = pricing_runtime.wait_for_failure() => return Err(error.into()),
+    }
     Ok(())
 }

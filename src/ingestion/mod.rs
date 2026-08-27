@@ -3,25 +3,60 @@
 
 mod chainlink;
 mod coinbase;
-mod pyth;
+mod kraken;
 
 use std::sync::Arc;
 
+use tokio::task::JoinSet;
+
 use crate::{
-    config::Config,
+    config::OracleConfig,
     domain::{now, Latest, Source},
 };
 
-pub fn spawn_pollers(cfg: Arc<Config>, latest: Latest) {
+pub(crate) fn add_pollers(
+    tasks: &mut JoinSet<&'static str>,
+    cfg: Arc<OracleConfig>,
+    latest: Latest,
+) {
     // Coinbase Exchange rejects requests without a User-Agent.
     let client = reqwest::Client::builder()
         .user_agent("kage-pricing/0.1")
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .expect("building http client");
-    tokio::spawn(coinbase::poll(cfg.clone(), latest.clone(), client.clone()));
-    tokio::spawn(pyth::poll(cfg.clone(), latest.clone(), client.clone()));
-    tokio::spawn(chainlink::poll(cfg, latest, client));
+    if cfg
+        .assets
+        .values()
+        .any(|asset| asset.coinbase_product.is_some())
+    {
+        let cfg = cfg.clone();
+        let latest = latest.clone();
+        let client = client.clone();
+        tasks.spawn(async move {
+            coinbase::poll(cfg, latest, client).await;
+            "coinbase"
+        });
+    }
+    if cfg.assets.values().any(|asset| asset.kraken_pair.is_some()) {
+        let cfg = cfg.clone();
+        let latest = latest.clone();
+        let client = client.clone();
+        tasks.spawn(async move {
+            kraken::poll(cfg, latest, client).await;
+            "kraken"
+        });
+    }
+    if cfg
+        .assets
+        .values()
+        .any(|asset| asset.chainlink_feed.is_some())
+    {
+        tasks.spawn(async move {
+            chainlink::poll(cfg, latest, client).await;
+            "chainlink"
+        });
+    }
 }
 
 fn record(latest: &Latest, asset: &str, source: Source, price: f64, ts: u64) {
@@ -49,13 +84,13 @@ mod tests {
     fn record_rejects_invalid_prices() {
         let latest = Latest::default();
         for bad in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
-            record(&latest, "ETH", Source::Pyth, bad, 1);
+            record(&latest, "ETH", Source::Kraken, bad, 1);
         }
         assert!(latest.read().unwrap().is_empty());
 
-        record(&latest, "ETH", Source::Pyth, 3200.0, 1);
+        record(&latest, "ETH", Source::Kraken, 3200.0, 1);
         assert_eq!(
-            latest.read().unwrap().get(&("ETH".into(), Source::Pyth)),
+            latest.read().unwrap().get(&("ETH".into(), Source::Kraken)),
             Some(&(3200.0, 1))
         );
     }
@@ -63,8 +98,8 @@ mod tests {
     #[test]
     fn record_clamps_future_timestamps() {
         let latest = Latest::default();
-        record(&latest, "ETH", Source::Pyth, 3200.0, now() + 3600);
-        let (_, ts) = latest.read().unwrap()[&("ETH".into(), Source::Pyth)];
+        record(&latest, "ETH", Source::Kraken, 3200.0, now() + 3600);
+        let (_, ts) = latest.read().unwrap()[&("ETH".into(), Source::Kraken)];
         assert!(ts <= now());
     }
 }

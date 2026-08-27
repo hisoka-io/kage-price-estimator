@@ -1,0 +1,28 @@
+{
+  "listen_addr": "127.0.0.1:8081",
+  "rpc_urls": ["https://ethereum-rpc.publicnode.com", "https://eth.drpc.org"],
+  "tick_secs": 1,
+  "fast_staleness_secs": 15,
+  "max_spread_pct": 1.5,
+  "quote_ttl_secs": 10,
+  "fee_pct": 0.0,
+  "assets": {
+    "ETH": {
+      "coinbase_product": "ETH-USD",
+      "kraken_pair": "ETHUSD",
+      "chainlink_feed": "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419",
+      "chainlink_heartbeat_secs": 3900
+    },
+    "USDC": {
+      "kraken_pair": "USDCUSD",
+      "chainlink_feed": "0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6",
+      "chainlink_heartbeat_secs": 87300
+    },
+    "USDT": {
+      "coinbase_product": "USDT-USD",
+      "kraken_pair": "USDTUSD",
+      "chainlink_feed": "0x3E7d1eAB13ad0104d2750B8863b489D65364e32D",
+      "chainlink_heartbeat_secs": 87300
+    }
+  }
+}

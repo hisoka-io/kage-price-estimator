@@ -25,12 +25,13 @@ pub async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<serde_j
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let stale: Vec<&str> = state
         .cfg
+        .oracle
         .assets
         .keys()
         .filter(|asset| {
             !spots.get(*asset).is_some_and(|spot| {
                 current_ms.saturating_sub(spot.observed_at_ms)
-                    <= state.cfg.fast_staleness_secs.saturating_mul(1_000)
+                    <= state.cfg.oracle.fast_staleness_secs.saturating_mul(1_000)
             })
         })
         .map(String::as_str)
@@ -53,14 +54,14 @@ fn spot_usd(
     asset: &str,
     now_ms: u64,
 ) -> Result<f64, ApiError> {
-    if !cfg.assets.contains_key(asset) {
+    if !cfg.oracle.assets.contains_key(asset) {
         return Err(ApiError::BadRequest(format!("unknown asset {asset}")));
     }
     spots
         .get(asset)
         .filter(|spot| {
             now_ms.saturating_sub(spot.observed_at_ms)
-                <= cfg.fast_staleness_secs.saturating_mul(1_000)
+                <= cfg.oracle.fast_staleness_secs.saturating_mul(1_000)
         })
         .map(|spot| spot.price)
         .ok_or_else(|| ApiError::Unavailable(format!("no fresh price for {asset}")))
@@ -131,7 +132,7 @@ fn validate_assets(state: &AppState, assets: &[String]) -> Result<HashSet<String
     }
     let assets: HashSet<String> = assets.iter().map(|a| a.to_uppercase()).collect();
     for asset in &assets {
-        if !state.cfg.assets.contains_key(asset) {
+        if !state.cfg.oracle.assets.contains_key(asset) {
             return Err(ApiError::BadRequest(format!("unknown asset {asset}")));
         }
     }
@@ -214,7 +215,7 @@ mod tests {
     #[tokio::test]
     async fn healthz_tracks_spot_freshness() {
         let mut cfg = Config::default();
-        cfg.assets.insert("ETH".into(), Default::default());
+        cfg.oracle.assets.insert("ETH".into(), Default::default());
         let state = AppState {
             cfg: Arc::new(cfg),
             spots: Default::default(),
@@ -272,8 +273,8 @@ mod tests {
             fee_pct: 0.1,
             ..Default::default()
         };
-        cfg.assets.insert("ETH".into(), Default::default());
-        cfg.assets.insert("USDC".into(), Default::default());
+        cfg.oracle.assets.insert("ETH".into(), Default::default());
+        cfg.oracle.assets.insert("USDC".into(), Default::default());
         let (key, address) = auth::parse_signing_key(&"07".repeat(32)).unwrap();
         let state = AppState {
             cfg: Arc::new(cfg),

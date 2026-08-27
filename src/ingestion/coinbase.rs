@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use super::record;
 use crate::{
-    config::Config,
+    config::OracleConfig,
     domain::{now, Latest, Source},
 };
 
@@ -15,7 +15,7 @@ struct Ticker {
     price: String,
 }
 
-pub async fn poll(cfg: Arc<Config>, latest: Latest, client: reqwest::Client) {
+pub async fn poll(cfg: Arc<OracleConfig>, latest: Latest, client: reqwest::Client) {
     // (asset, product), e.g. ("ETH", "ETH-USD"). No batch ticker endpoint on
     // the Exchange API, so one request per product per cycle.
     let products: Vec<(String, String)> = cfg

@@ -1,7 +1,8 @@
 default: ci
 
-run:
-    set -a; . ./.env; set +a; cargo run
+run profile="localnet":
+    test -f "config/{{profile}}.json"
+    set -a; . ./.env; set +a; KAGE_PRICING_CONFIG="config/{{profile}}.json" cargo run
 
 fmt:
     cargo fmt

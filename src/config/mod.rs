@@ -1,38 +1,41 @@
 use std::{collections::BTreeMap, net::SocketAddr};
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 /// Loaded from the JSON file in `KAGE_PRICING_CONFIG` (optional), then overridden by `KAGE_PRICING_*` env vars.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[derive(Debug, Clone)]
 pub struct Config {
     pub listen_addr: SocketAddr,
+    /// How long a signed quote is executable. Keep <= the oracle freshness bound.
+    pub quote_ttl_secs: u64,
+    /// Solver fee/spread (%) deducted from quote amount_out.
+    pub fee_pct: f64,
+    pub oracle: OracleConfig,
+}
+
+/// Source and aggregation settings reusable by both the HTTP server and an embedded solver oracle.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OracleConfig {
     /// JSON-RPC endpoints for Chainlink reads, tried in order; must match the `chainlink_feed` chain.
     pub rpc_urls: Vec<String>,
     pub tick_secs: u64,
-    /// Staleness bound for Coinbase/Pyth; Chainlink uses per-feed `chainlink_heartbeat_secs`.
+    /// Staleness bound for Coinbase/Kraken; Chainlink uses per-feed `chainlink_heartbeat_secs`.
     pub fast_staleness_secs: u64,
     /// Max spread (%) within which two sources count as agreeing; the median is only published
     /// when a second source agrees with it. Keep >= 2x the widest Chainlink deviation threshold.
     pub max_spread_pct: f64,
-    /// Reject Pyth samples whose confidence interval exceeds this % of the price.
-    pub pyth_max_confidence_pct: f64,
-    /// How long a signed quote is executable. Keep <= fast_staleness_secs:
-    /// a quote must not outlive the data it was priced on.
-    pub quote_ttl_secs: u64,
-    /// Solver fee/spread (%) deducted from quote amount_out.
-    pub fee_pct: f64,
     /// Assets by symbol (ETH, WBTC, ...); prices are asset/USD, cross-rates computed at quote time.
     pub assets: BTreeMap<String, AssetConfig>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AssetConfig {
     /// Coinbase Exchange product id, e.g. "ETH-USD" (absent for USDC: no such product).
     pub coinbase_product: Option<String>,
-    /// Pyth price feed id (hex).
-    pub pyth_id: Option<String>,
+    /// Kraken spot pair, e.g. "ETHUSD" or "USDCUSD".
+    pub kraken_pair: Option<String>,
     /// Chainlink aggregator address on the `rpc_url` chain.
     pub chainlink_feed: Option<String>,
     /// The feed's decimals(); defaults to 8 (all Chainlink USD feeds).
@@ -45,7 +48,7 @@ impl AssetConfig {
     fn source_count(&self) -> usize {
         [
             self.coinbase_product.is_some(),
-            self.pyth_id.is_some(),
+            self.kraken_pair.is_some(),
             self.chainlink_feed.is_some(),
         ]
         .iter()
@@ -58,15 +61,78 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             listen_addr: SocketAddr::from(([127, 0, 0, 1], 8081)),
+            quote_ttl_secs: 5,
+            fee_pct: 0.0,
+            oracle: OracleConfig::default(),
+        }
+    }
+}
+
+impl Default for OracleConfig {
+    fn default() -> Self {
+        Self {
             rpc_urls: Vec::new(),
             tick_secs: 1,
             fast_staleness_secs: 10,
             max_spread_pct: 1.5,
-            pyth_max_confidence_pct: 0.5,
-            quote_ttl_secs: 5,
-            fee_pct: 0.0,
             assets: BTreeMap::new(),
         }
+    }
+}
+
+/// Flat on-disk server format retained for compatibility with existing config files.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawConfig {
+    listen_addr: SocketAddr,
+    quote_ttl_secs: u64,
+    fee_pct: f64,
+    rpc_urls: Vec<String>,
+    tick_secs: u64,
+    fast_staleness_secs: u64,
+    max_spread_pct: f64,
+    assets: BTreeMap<String, AssetConfig>,
+}
+
+impl Default for RawConfig {
+    fn default() -> Self {
+        let config = Config::default();
+        Self {
+            listen_addr: config.listen_addr,
+            quote_ttl_secs: config.quote_ttl_secs,
+            fee_pct: config.fee_pct,
+            rpc_urls: config.oracle.rpc_urls,
+            tick_secs: config.oracle.tick_secs,
+            fast_staleness_secs: config.oracle.fast_staleness_secs,
+            max_spread_pct: config.oracle.max_spread_pct,
+            assets: config.oracle.assets,
+        }
+    }
+}
+
+impl From<RawConfig> for Config {
+    fn from(raw: RawConfig) -> Self {
+        Self {
+            listen_addr: raw.listen_addr,
+            quote_ttl_secs: raw.quote_ttl_secs,
+            fee_pct: raw.fee_pct,
+            oracle: OracleConfig {
+                rpc_urls: raw.rpc_urls,
+                tick_secs: raw.tick_secs,
+                fast_staleness_secs: raw.fast_staleness_secs,
+                max_spread_pct: raw.max_spread_pct,
+                assets: raw.assets,
+            },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Config {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        RawConfig::deserialize(deserializer).map(Into::into)
     }
 }
 
@@ -133,18 +199,26 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
-        // Zero would panic tokio::time::interval or reject every sample.
+        self.oracle.validate()?;
+        if self.quote_ttl_secs == 0 {
+            return Err(ConfigError::ZeroInterval("quote_ttl_secs"));
+        }
+        if !(0.0..100.0).contains(&self.fee_pct) {
+            return Err(ConfigError::BadFee);
+        }
+        Ok(())
+    }
+}
+
+impl OracleConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
         for (name, value) in [
             ("tick_secs", self.tick_secs),
             ("fast_staleness_secs", self.fast_staleness_secs),
-            ("quote_ttl_secs", self.quote_ttl_secs),
         ] {
             if value == 0 {
                 return Err(ConfigError::ZeroInterval(name));
             }
-        }
-        if !(0.0..100.0).contains(&self.fee_pct) {
-            return Err(ConfigError::BadFee);
         }
         for (symbol, asset) in &self.assets {
             if asset.source_count() < 2 {
@@ -175,7 +249,7 @@ mod tests {
     fn defaults_when_nothing_set() {
         let cfg = Config::load_from(None, no_env).unwrap();
         assert_eq!(cfg.listen_addr, "127.0.0.1:8081".parse().unwrap());
-        assert!(cfg.assets.is_empty());
+        assert!(cfg.oracle.assets.is_empty());
     }
 
     #[test]
@@ -239,8 +313,18 @@ mod tests {
         ));
 
         let ok = r#"{"assets": {"ETH": {"coinbase_product": "ETH-USD",
-            "pyth_id": "0xff61"}}}"#;
+            "kraken_pair": "ETHUSD"}}}"#;
         let cfg = Config::load_from(Some(("t.json".into(), ok.into())), no_env).unwrap();
-        assert_eq!(cfg.assets["ETH"].source_count(), 2);
+        assert_eq!(cfg.oracle.assets["ETH"].source_count(), 2);
+    }
+
+    #[test]
+    fn oracle_config_deserializes_without_server_settings() {
+        let oracle: OracleConfig = serde_json::from_str(
+            r#"{"assets":{"ETH":{"coinbase_product":"ETH-USD","kraken_pair":"ETHUSD"}}}"#,
+        )
+        .unwrap();
+        oracle.validate().unwrap();
+        assert_eq!(oracle.assets["ETH"].source_count(), 2);
     }
 }

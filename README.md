@@ -1,13 +1,13 @@
 # kage-price-estimate
 
-USD price oracle: polls Coinbase, Pyth, and Chainlink, aggregates them into a
+USD price oracle: polls Coinbase, Kraken, and Chainlink, aggregates them into a
 per-asset median spot price, and serves quotes and a signed SSE feed.
 
 ## Pipeline
 
 ```
 Coinbase (2s) ─┐
-Pyth     (1s) ─┼─► latest sample per (asset, source) ─► every tick_secs:
+Kraken   (2s) ─┼─► latest sample per (asset, source) ─► every tick_secs:
 Chainlink(12s)─┘      quorum ─► spot price ─► quotes / feed
 ```
 
@@ -19,15 +19,13 @@ Chainlink(12s)─┘      quorum ─► spot price ─► quotes / feed
 now − sample_ts ≤ staleness_bound
 ```
 
-where the bound is `fast_staleness_secs` for Coinbase/Pyth and the per-feed
+where the bound is `fast_staleness_secs` for Coinbase/Kraken and the per-feed
 `chainlink_heartbeat_secs` for Chainlink. Timestamps ahead of the local clock
 are clamped to `now` at ingestion, so nothing can stay fresh forever.
 
 **A price is valid** (accepted at ingestion) iff it is finite and `> 0`.
 Additionally per source:
 
-- **Pyth**: rejected if its confidence interval exceeds
-  `pyth_max_confidence_pct` of the price — fresh but uncertain is still junk.
 - **Chainlink**: rejected if the round is incomplete (`updatedAt = 0`) or the
   answer was carried over from a stale round (`answeredInRound < roundId`).
 
@@ -95,22 +93,17 @@ price = answer / 10^chainlink_decimals        (rejected if answer < 0 or ≥ 2^1
 
 `chainlink_decimals` defaults to 8 (all Chainlink USD feeds).
 
-**Pyth decode**:
-
-```
-price = raw × 10^expo
-```
+Kraken's public ticker endpoint requires no API key.
 
 ## Config
 
-See [config.example.json](config.example.json). Load order: defaults ← JSON
+See [config/example.json](config/example.json). Load order: defaults ← JSON
 file (`KAGE_PRICING_CONFIG`) ← `KAGE_PRICING_*` env vars.
 
 ## Run
 
 ```
-KAGE_PRICING_CONFIG=config.example.json \
-KAGE_PRICING_FEED_TOKEN=local-pricing-token cargo run
+just run localnet
 curl 'localhost:8081/quote?from=ETH&to=USDC&amount=1'
 FEED_TOKEN=local-pricing-token node scripts/subscribe.mjs ETH LINK
 ```

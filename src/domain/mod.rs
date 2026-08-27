@@ -9,7 +9,7 @@ use crate::config::Config;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Source {
     Coinbase,
-    Pyth,
+    Kraken,
     Chainlink,
 }
 
