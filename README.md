@@ -1,7 +1,8 @@
 # kage-price-estimate
 
-USD price oracle: polls Coinbase, Kraken, and Chainlink, aggregates them into a
-per-asset median spot price, and serves quotes and a signed SSE feed.
+USD price oracle and reusable Rust library. It polls Coinbase, Kraken, and
+Chainlink, builds an atomic fixed-point price snapshot, and optionally serves
+quotes and an authenticated SSE feed.
 
 ## Pipeline
 
@@ -23,14 +24,15 @@ where the bound is `fast_staleness_secs` for Coinbase/Kraken and the per-feed
 `chainlink_heartbeat_secs` for Chainlink. Timestamps ahead of the local clock
 are clamped to `now` at ingestion, so nothing can stay fresh forever.
 
-**A price is valid** (accepted at ingestion) iff it is finite and `> 0`.
+**A price is valid** iff it is positive and can be represented exactly at 18
+decimal fixed-point precision. Source decimal strings never pass through `f64`.
 Additionally per source:
 
 - **Chainlink**: rejected if the round is incomplete (`updatedAt = 0`) or the
   answer was carried over from a stale round (`answeredInRound < roundId`).
 
 **Quorum** over the n fresh samples for an asset, where two prices *agree*
-iff `spread ≤ max_spread_pct` with `spread = (hi − lo) / midpoint × 100`.
+iff `spread_bps ≤ max_spread_bps`.
 Invariant: a published price is always corroborated by a second source.
 
 | n       | spot price                                                                     |
@@ -53,37 +55,53 @@ and the request carries the bearer token configured in
 `KAGE_PRICING_FEED_TOKEN`. If the token is unset, `/feed` returns 503.
 
 The initial `snapshot` and subsequent `tick` events publish fixed-point USD
-prices. `price_e18` is a decimal string with 18 implied decimals, normalized
-from the aggregated price at 8-decimal precision. `sequence` increases for
-every published asset tick.
+prices. `price_e18` is a decimal string with 18 implied decimals. A tick also
+includes its source set, spread, and exact validity deadline. One `sequence`
+identifies a complete atomic multi-asset snapshot.
 
 ```json
 {
   "asset": "ETH",
   "price_e18": "3200125000000000000000",
   "observed_at_ms": 1786812345000,
-  "sequence": 1024
+  "valid_until_ms": 1786812355000,
+  "sequence": 1024,
+  "sources": ["kraken", "chainlink"],
+  "spread_bps": 8
 }
 ```
+
+## Embed in a solver
+
+Disable the server feature and retain `OracleRuntime` so poller failures are
+supervised:
+
+```toml
+kage-price-estimate = { git = "...", rev = "<pinned commit>", default-features = false }
+```
+
+Call `PricingHandle::fresh_pair` immediately before reservation. It returns
+both assets from the same immutable snapshot, including source evidence and
+validity deadlines. Missing or stale quorum returns an error.
 
 ## Equations
 
 **Quote** (`GET /quote?from=A&to=B&amount=x`): a signed executable quote off
-the latest spot prices —
+the latest spot prices. `amount` is a positive decimal string with at most 18
+fractional digits; every calculation below uses integers and rounds down —
 
 ```
-price      = spot(A/USD) / spot(B/USD)
-amount_out = x × price × (1 − fee_pct / 100)
-expires_at = now + quote_ttl_secs
-payload    = "kage-quote:<FROM>:<TO>:<amount_in>:<amount_out>:<expires_at>"
+price_e18      = floor(spot_A_e18 × 10^18 / spot_B_e18)
+amount_out_e18 = floor(amount_in_e18 × spot_A_e18 / spot_B_e18 × (10000 − fee_bps) / 10000)
+expires_at     = min(now + quote_ttl_secs, source validity deadline)
+payload        = "kage-quote-v2:<FROM>:<TO>:<price_e18>:<amount_in_e18>:<amount_out_e18>:<fee_bps>:<expires_at>"
 ```
 
 signed EIP-191 with the key in `KAGE_PRICING_QUOTE_SIGNING_KEY` (env only,
 never the config file; unset → 503). Verifiers recover the signer from the
 **exact `payload` bytes** and parse the terms from it — never reconstruct the
-string. Keep `quote_ttl_secs` ≤ `fast_staleness_secs`: a quote must not
-outlive the data it was priced on. Every quote is logged at `info`.
-`amount` must be finite and > 0; a non-finite `amount_out` is rejected.
+string. `price_e18`, `amount_in_e18`, and `amount_out_e18` are JSON strings
+containing integers with 18 implied decimals. Every quote is logged at `info`.
 
 **Chainlink decode**: `latestRoundData()` answer is `int256`:
 

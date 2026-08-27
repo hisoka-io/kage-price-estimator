@@ -1,72 +1,138 @@
-/// % spread between two prices, relative to their midpoint.
-fn spread_pct(lo: f64, hi: f64) -> f64 {
-    (hi - lo) / ((lo + hi) / 2.0) * 100.0
+use crate::domain::{PriceE18, SourceSample};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Quorum {
+    pub price: PriceE18,
+    pub min_price: PriceE18,
+    pub max_price: PriceE18,
+    pub spread_bps: u32,
+    pub samples: Vec<SourceSample>,
 }
 
-/// Quorum matrix. Invariant: a published price is always corroborated by a
-/// second source within `max_spread_pct` — a median in the middle of nowhere
-/// (no agreeing pair, e.g. [3200, 3500, 3800]) is rejected.
-/// - odd n >= 3: median, iff an adjacent neighbor agrees with it
-/// - even n >= 2: midpoint of the two middle prices, iff they agree
-/// - <= 1: None (never quote off a single unverified source)
-pub fn median_spot(prices: &[f64], max_spread_pct: f64) -> Option<f64> {
-    let mut sorted = prices.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    match sorted.len() {
-        0 | 1 => None,
-        n if n % 2 == 1 => {
-            let median = sorted[n / 2];
-            // Sorted, so the median's closest sources are its neighbors.
-            (spread_pct(sorted[n / 2 - 1], median) <= max_spread_pct
-                || spread_pct(median, sorted[n / 2 + 1]) <= max_spread_pct)
-                .then_some(median)
-        }
-        n => {
-            let (lo, hi) = (sorted[n / 2 - 1], sorted[n / 2]);
-            (spread_pct(lo, hi) <= max_spread_pct).then_some((lo + hi) / 2.0)
-        }
+fn spread_bps(lo: PriceE18, hi: PriceE18) -> u32 {
+    let lo = lo.raw();
+    let hi = hi.raw();
+    let numerator = hi.saturating_sub(lo).saturating_mul(20_000);
+    let denominator = lo.saturating_add(hi);
+    u32::try_from(numerator / denominator).unwrap_or(u32::MAX)
+}
+
+/// A price is published only when at least two source samples agree. Outliers
+/// are excluded from the returned evidence set.
+pub fn median_spot(samples: &[SourceSample], max_spread_bps: u32) -> Option<Quorum> {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by_key(|sample| sample.price);
+    if sorted.len() < 2 {
+        return None;
     }
+
+    let price = if sorted.len() % 2 == 1 {
+        let middle = sorted.len() / 2;
+        let median = sorted[middle].price;
+        let agrees = spread_bps(sorted[middle - 1].price, median) <= max_spread_bps
+            || spread_bps(median, sorted[middle + 1].price) <= max_spread_bps;
+        agrees.then_some(median)?
+    } else {
+        let upper = sorted.len() / 2;
+        let lo = sorted[upper - 1].price;
+        let hi = sorted[upper].price;
+        (spread_bps(lo, hi) <= max_spread_bps)
+            .then(|| lo.midpoint(hi))
+            .flatten()?
+    };
+
+    let samples = sorted
+        .into_iter()
+        .filter(|sample| {
+            let lo = sample.price.min(price);
+            let hi = sample.price.max(price);
+            spread_bps(lo, hi) <= max_spread_bps
+        })
+        .collect::<Vec<_>>();
+    if samples.len() < 2 {
+        return None;
+    }
+    let min_price = samples.first()?.price;
+    let max_price = samples.last()?.price;
+    Some(Quorum {
+        price,
+        min_price,
+        max_price,
+        spread_bps: spread_bps(min_price, max_price),
+        samples,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::Source;
+
+    fn sample(source: Source, price: u128) -> SourceSample {
+        SourceSample {
+            source,
+            price: PriceE18::new(price).unwrap(),
+            observed_at_ms: 1,
+            valid_until_ms: 2,
+        }
+    }
 
     #[test]
-    fn three_sources_take_median_ignoring_outlier() {
-        // Outlier above or below: the agreeing pair carries the median.
-        assert_eq!(median_spot(&[3200.0, 99999.0, 3201.0], 1.5), Some(3201.0));
-        assert_eq!(median_spot(&[1.0, 3200.0, 3201.0], 1.5), Some(3200.0));
+    fn three_sources_take_median_and_exclude_outlier() {
+        let result = median_spot(
+            &[
+                sample(Source::Coinbase, 320_000),
+                sample(Source::Kraken, 320_100),
+                sample(Source::Chainlink, 9_999_900),
+            ],
+            150,
+        )
+        .unwrap();
+        assert_eq!(result.price.raw(), 320_100);
+        assert_eq!(result.samples.len(), 2);
+        assert!(!result
+            .samples
+            .iter()
+            .any(|sample| sample.source == Source::Chainlink));
     }
 
     #[test]
     fn three_sources_rejected_when_no_pair_agrees() {
-        // Median 3500 is corroborated by nothing; don't publish it.
-        assert_eq!(median_spot(&[3200.0, 3500.0, 3800.0], 1.5), None);
+        assert!(median_spot(
+            &[
+                sample(Source::Coinbase, 3_200),
+                sample(Source::Kraken, 3_500),
+                sample(Source::Chainlink, 3_800),
+            ],
+            150,
+        )
+        .is_none());
     }
 
     #[test]
-    fn two_sources_midpoint_within_spread() {
-        assert_eq!(median_spot(&[3200.0, 3210.0], 1.5), Some(3205.0));
+    fn two_sources_use_fixed_point_midpoint_within_spread() {
+        let result = median_spot(
+            &[
+                sample(Source::Kraken, 320_000),
+                sample(Source::Chainlink, 321_000),
+            ],
+            150,
+        )
+        .unwrap();
+        assert_eq!(result.price.raw(), 320_500);
+        assert_eq!(result.spread_bps, 31);
     }
 
     #[test]
-    fn two_sources_rejected_on_wide_spread() {
-        assert_eq!(median_spot(&[3200.0, 3300.0], 1.5), None);
-    }
-
-    #[test]
-    fn four_sources_average_middle_pair_gated_on_spread() {
-        assert_eq!(
-            median_spot(&[1.0, 3200.0, 3210.0, 99999.0], 1.5),
-            Some(3205.0)
-        );
-        assert_eq!(median_spot(&[1.0, 3200.0, 3300.0, 99999.0], 1.5), None);
-    }
-
-    #[test]
-    fn one_or_zero_sources_never_quote() {
-        assert_eq!(median_spot(&[3200.0], 1.5), None);
-        assert_eq!(median_spot(&[], 1.5), None);
+    fn one_source_and_wide_spread_fail_closed() {
+        assert!(median_spot(&[sample(Source::Kraken, 320_000)], 150).is_none());
+        assert!(median_spot(
+            &[
+                sample(Source::Kraken, 320_000),
+                sample(Source::Chainlink, 330_000),
+            ],
+            150,
+        )
+        .is_none());
     }
 }

@@ -4,15 +4,32 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
 
+[features]
+default = ["server"]
+server = [
+    "dep:axum",
+    "dep:k256",
+    "dep:sha3",
+    "dep:tokio-stream",
+    "dep:tracing-subscriber",
+    "dep:uint",
+]
+
 [dependencies]
-axum = "0.8"
-k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
-sha3 = "0.10"
+axum = { version = "0.8", optional = true }
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"], optional = true }
+sha3 = { version = "0.10", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-stream = { version = "0.1", features = ["sync"], optional = true }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+uint = { version = "0.9.5", default-features = false, optional = true }
+
+[[bin]]
+name = "kage-price-estimate"
+path = "src/main.rs"
+required-features = ["server"]

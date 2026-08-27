@@ -5,7 +5,7 @@ use serde::Deserialize;
 use super::record;
 use crate::{
     config::OracleConfig,
-    domain::{Latest, Source},
+    domain::{Latest, PriceE18, Source},
 };
 
 // Mainnet blocks every ~12s; polling faster just rereads the same round.
@@ -18,20 +18,25 @@ struct RpcResponse {
 }
 
 pub async fn poll(cfg: Arc<OracleConfig>, latest: Latest, client: reqwest::Client) {
-    let feeds: Vec<(String, String, u32)> = cfg
+    let feeds: Vec<(String, String, u32, u64)> = cfg
         .assets
         .iter()
         .filter_map(|(asset, a)| {
-            a.chainlink_feed
-                .clone()
-                .map(|f| (asset.clone(), f, a.chainlink_decimals.unwrap_or(8)))
+            a.chainlink_feed.clone().map(|f| {
+                (
+                    asset.clone(),
+                    f,
+                    a.chainlink_decimals.unwrap_or(8),
+                    a.chainlink_heartbeat_secs.unwrap_or_default(),
+                )
+            })
         })
         .collect();
     if feeds.is_empty() || cfg.rpc_urls.is_empty() {
         return; // validate() guarantees feeds always come with rpc_urls
     }
     loop {
-        for (asset, feed, decimals) in &feeds {
+        for (asset, feed, decimals, heartbeat_secs) in &feeds {
             let body = serde_json::json!({
                 "jsonrpc": "2.0", "id": 1, "method": "eth_call",
                 "params": [{"to": feed, "data": "0xfeaf968c"}, "latest"],
@@ -41,7 +46,14 @@ pub async fn poll(cfg: Arc<OracleConfig>, latest: Latest, client: reqwest::Clien
             for rpc_url in &cfg.rpc_urls {
                 match eth_call(&client, rpc_url, &body, *decimals).await {
                     Ok((price, updated_at)) => {
-                        record(&latest, asset, Source::Chainlink, price, updated_at);
+                        record(
+                            &latest,
+                            asset,
+                            Source::Chainlink,
+                            price,
+                            updated_at.saturating_mul(1_000),
+                            heartbeat_secs.saturating_mul(1_000),
+                        );
                         done = true;
                         break;
                     }
@@ -61,7 +73,7 @@ async fn eth_call(
     rpc_url: &str,
     body: &serde_json::Value,
     decimals: u32,
-) -> Result<(f64, u64), String> {
+) -> Result<(PriceE18, u64), String> {
     let resp = client
         .post(rpc_url)
         .json(body)
@@ -85,7 +97,7 @@ async fn eth_call(
 /// answer, startedAt, updatedAt, answeredInRound. Rejects incomplete rounds
 /// (updatedAt = 0) and answers carried over from a stale round
 /// (answeredInRound < roundId).
-fn decode_latest_round_data(hex: &str, decimals: u32) -> Option<(f64, u64)> {
+fn decode_latest_round_data(hex: &str, decimals: u32) -> Option<(PriceE18, u64)> {
     let hex = hex.strip_prefix("0x")?;
     if hex.len() < 5 * 64 {
         return None;
@@ -107,7 +119,7 @@ fn decode_latest_round_data(hex: &str, decimals: u32) -> Option<(f64, u64)> {
     if answered_in_round < round_id {
         return None;
     }
-    Some((answer as f64 / 10f64.powi(decimals as i32), updated_at))
+    Some((PriceE18::from_scaled(answer, decimals)?, updated_at))
 }
 
 #[cfg(test)]
@@ -125,7 +137,7 @@ mod tests {
     fn decodes_latest_round_data() {
         let hex = round(1, 320050000000, 1718000000, 1); // 3200.50 @ 8 decimals
         let (price, ts) = decode_latest_round_data(&hex, 8).unwrap();
-        assert!((price - 3200.50).abs() < 1e-9);
+        assert_eq!(price, PriceE18::parse_decimal("3200.50").unwrap());
         assert_eq!(ts, 1718000000);
     }
 
@@ -133,7 +145,7 @@ mod tests {
     fn scales_by_configured_decimals() {
         let hex = round(1, 320050000000, 1718000000, 1);
         let (price, _) = decode_latest_round_data(&hex, 10).unwrap();
-        assert!((price - 32.0050).abs() < 1e-9);
+        assert_eq!(price, PriceE18::parse_decimal("32.0050").unwrap());
     }
 
     #[test]

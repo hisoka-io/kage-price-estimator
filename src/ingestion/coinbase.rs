@@ -5,7 +5,7 @@ use serde::Deserialize;
 use super::record;
 use crate::{
     config::OracleConfig,
-    domain::{now, Latest, Source},
+    domain::{now_ms, Latest, PriceE18, Source},
 };
 
 const INTERVAL: Duration = Duration::from_secs(2);
@@ -29,7 +29,14 @@ pub async fn poll(cfg: Arc<OracleConfig>, latest: Latest, client: reqwest::Clien
     loop {
         for (asset, product) in &products {
             match fetch_price(&client, product).await {
-                Ok(price) => record(&latest, asset, Source::Coinbase, price, now()),
+                Ok(price) => record(
+                    &latest,
+                    asset,
+                    Source::Coinbase,
+                    price,
+                    now_ms(),
+                    cfg.fast_staleness_secs.saturating_mul(1_000),
+                ),
                 Err(e) => tracing::warn!(product, error = %e, "coinbase: poll failed"),
             }
         }
@@ -37,7 +44,7 @@ pub async fn poll(cfg: Arc<OracleConfig>, latest: Latest, client: reqwest::Clien
     }
 }
 
-async fn fetch_price(client: &reqwest::Client, product: &str) -> Result<f64, String> {
+async fn fetch_price(client: &reqwest::Client, product: &str) -> Result<PriceE18, String> {
     let url = format!("https://api.exchange.coinbase.com/products/{product}/ticker");
     let resp = client
         .get(&url)
@@ -48,8 +55,5 @@ async fn fetch_price(client: &reqwest::Client, product: &str) -> Result<f64, Str
         .error_for_status()
         .map_err(|e| format!("http error: {e}"))?;
     let ticker: Ticker = resp.json().await.map_err(|e| format!("bad body: {e}"))?;
-    ticker
-        .price
-        .parse()
-        .map_err(|_| format!("bad price {:?}", ticker.price))
+    PriceE18::parse_decimal(&ticker.price).ok_or_else(|| format!("bad price {:?}", ticker.price))
 }

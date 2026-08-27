@@ -13,7 +13,19 @@ use super::{
     dto::{FeedParams, QuoteParams, QuoteResponse},
     error::ApiError,
 };
-use crate::domain::{now, now_ms, AppState, Spot};
+use crate::domain::{now, now_ms, AppState, PriceE18, PriceSnapshot, PRICE_E18_SCALE};
+
+const BPS_SCALE: u16 = 10_000;
+
+mod fixed {
+    #![allow(clippy::assign_op_pattern, clippy::manual_div_ceil)]
+
+    uint::construct_uint! {
+        pub struct U256(4);
+    }
+}
+
+use fixed::U256;
 
 /// Ok only when every configured asset has a fresh price; catches dead
 /// pollers and a dead aggregator.
@@ -29,10 +41,10 @@ pub async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<serde_j
         .assets
         .keys()
         .filter(|asset| {
-            !spots.get(*asset).is_some_and(|spot| {
-                current_ms.saturating_sub(spot.observed_at_ms)
-                    <= state.cfg.oracle.fast_staleness_secs.saturating_mul(1_000)
-            })
+            !spots
+                .spots
+                .get(*asset)
+                .is_some_and(|spot| current_ms <= spot.valid_until_ms)
         })
         .map(String::as_str)
         .collect();
@@ -48,23 +60,48 @@ pub async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<serde_j
 
 /// The asset's USD spot, or an error if the asset is unknown or its price
 /// has gone stale (pollers down / quorum lost).
-fn spot_usd(
+fn spot_usd_e18(
     cfg: &crate::config::Config,
-    spots: &std::collections::HashMap<String, Spot>,
+    spots: &PriceSnapshot,
     asset: &str,
     now_ms: u64,
-) -> Result<f64, ApiError> {
+) -> Result<(u128, u64), ApiError> {
     if !cfg.oracle.assets.contains_key(asset) {
         return Err(ApiError::BadRequest(format!("unknown asset {asset}")));
     }
     spots
+        .spots
         .get(asset)
-        .filter(|spot| {
-            now_ms.saturating_sub(spot.observed_at_ms)
-                <= cfg.oracle.fast_staleness_secs.saturating_mul(1_000)
-        })
-        .map(|spot| spot.price)
+        .filter(|spot| now_ms <= spot.valid_until_ms)
+        .map(|spot| (spot.price.raw(), spot.valid_until_ms))
         .ok_or_else(|| ApiError::Unavailable(format!("no fresh price for {asset}")))
+}
+
+fn parse_amount_e18(value: &str) -> Option<u128> {
+    let value = value.trim();
+    let fraction_len = value
+        .split_once('.')
+        .map_or(0, |(_, fraction)| fraction.len());
+    (fraction_len <= 18)
+        .then(|| PriceE18::parse_decimal(value))
+        .flatten()
+        .map(PriceE18::raw)
+}
+
+fn mul_div(a: u128, b: u128, denominator: u128) -> Option<U256> {
+    U256::from(a)
+        .checked_mul(U256::from(b))?
+        .checked_div(U256::from(denominator))
+}
+
+fn apply_fee_bps(amount: U256, fee_bps: u16) -> Option<U256> {
+    let scale = U256::from(BPS_SCALE);
+    let multiplier = U256::from(BPS_SCALE.checked_sub(fee_bps)?);
+    let quotient = amount / scale;
+    let remainder = amount % scale;
+    quotient
+        .checked_mul(multiplier)?
+        .checked_add(remainder.checked_mul(multiplier)? / scale)
 }
 
 /// Executable quote off the in-memory USD spots: cross rate spot(from/USD) /
@@ -79,46 +116,64 @@ pub async fn quote(
         .signer
         .as_ref()
         .ok_or_else(|| ApiError::Unavailable("quote signing not configured".into()))?;
-    if !(p.amount.is_finite() && p.amount > 0.0) {
-        return Err(ApiError::BadRequest("amount must be > 0".into()));
-    }
+    let amount_in_e18 = parse_amount_e18(&p.amount).ok_or_else(|| {
+        ApiError::BadRequest("amount must be > 0 with at most 18 decimal places".into())
+    })?;
     let (from, to) = (p.from.to_uppercase(), p.to.to_uppercase());
     let now = now();
-    let price = {
+    let (from_price_e18, to_price_e18, valid_until_ms) = {
         let spots = state
             .spots
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current_ms = now_ms();
-        spot_usd(&state.cfg, &spots, &from, current_ms)?
-            / spot_usd(&state.cfg, &spots, &to, current_ms)?
+        let (from_price, from_valid_until_ms) =
+            spot_usd_e18(&state.cfg, &spots, &from, current_ms)?;
+        let (to_price, to_valid_until_ms) = spot_usd_e18(&state.cfg, &spots, &to, current_ms)?;
+        (
+            from_price,
+            to_price,
+            from_valid_until_ms.min(to_valid_until_ms),
+        )
     };
-    let amount_out = p.amount * price * (1.0 - state.cfg.fee_pct / 100.0);
-    // f64 overflow serializes as JSON null; reject instead of 200-with-null.
-    if !amount_out.is_finite() {
-        return Err(ApiError::BadRequest("amount too large".into()));
+    let price_e18 = mul_div(from_price_e18, PRICE_E18_SCALE, to_price_e18)
+        .ok_or_else(|| ApiError::BadRequest("price is outside the supported range".into()))?;
+    let gross_amount_out_e18 = mul_div(amount_in_e18, from_price_e18, to_price_e18)
+        .ok_or_else(|| ApiError::BadRequest("amount is outside the supported range".into()))?;
+    let amount_out_e18 = apply_fee_bps(gross_amount_out_e18, state.cfg.fee_bps)
+        .filter(|amount| !amount.is_zero())
+        .ok_or_else(|| ApiError::BadRequest("amount is too small".into()))?;
+    let expires_at = (now + state.cfg.quote_ttl_secs).min(valid_until_ms / 1_000);
+    if expires_at <= now {
+        return Err(ApiError::Unavailable(
+            "prices expire before a quote can be issued".into(),
+        ));
     }
-    let expires_at = now + state.cfg.quote_ttl_secs;
+    let price_e18 = price_e18.to_string();
+    let amount_in_e18 = amount_in_e18.to_string();
+    let amount_out_e18 = amount_out_e18.to_string();
     let payload = format!(
-        "kage-quote:{from}:{to}:{amount_in}:{amount_out}:{expires_at}",
-        amount_in = p.amount
+        "kage-quote-v2:{from}:{to}:{price_e18}:{amount_in_e18}:{amount_out_e18}:{fee_bps}:{expires_at}",
+        fee_bps = state.cfg.fee_bps,
     );
     let signature = auth::sign_eip191(signer, &payload);
     // Every quote is a signed commitment; keep the audit trail.
     tracing::info!(
         from,
         to,
-        amount_in = p.amount,
-        amount_out,
+        amount_in_e18,
+        amount_out_e18,
+        fee_bps = state.cfg.fee_bps,
         expires_at,
         "quote"
     );
     Ok(Json(QuoteResponse {
         from,
         to,
-        price,
-        amount_in: p.amount,
-        amount_out,
+        price_e18,
+        amount_in_e18,
+        amount_out_e18,
+        fee_bps: state.cfg.fee_bps,
         expires_at,
         payload,
         signature,
@@ -167,13 +222,20 @@ fn snapshot(state: &AppState, assets: &HashSet<String>) -> serde_json::Value {
     assets
         .iter()
         .map(|asset| {
-            let tick = spots.get(asset).map_or(serde_json::Value::Null, |spot| {
-                serde_json::json!({
-                    "price_e18": spot.price_e18,
-                    "observed_at_ms": spot.observed_at_ms,
-                    "sequence": spot.sequence,
-                })
-            });
+            let tick = spots
+                .spots
+                .get(asset)
+                .filter(|spot| now_ms() <= spot.valid_until_ms)
+                .map_or(serde_json::Value::Null, |spot| {
+                    serde_json::json!({
+                        "price_e18": spot.price.to_string(),
+                        "observed_at_ms": spot.observed_at_ms,
+                        "valid_until_ms": spot.valid_until_ms,
+                        "sequence": spot.sequence,
+                        "sources": spot.samples.iter().map(|sample| sample.source).collect::<Vec<_>>(),
+                        "spread_bps": spot.spread_bps,
+                    })
+                });
             (asset.clone(), tick)
         })
         .collect::<serde_json::Map<_, _>>()
@@ -210,7 +272,30 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::config::Config;
+    use crate::{
+        config::Config,
+        domain::{PriceE18, Source, SourceSample, Spot},
+    };
+
+    fn spot(price: &str, sequence: u64) -> Spot {
+        let current_ms = now_ms();
+        let price = PriceE18::parse_decimal(price).unwrap();
+        Spot {
+            price,
+            observed_at_ms: current_ms,
+            valid_until_ms: current_ms + 10_000,
+            sequence,
+            min_price: price,
+            max_price: price,
+            spread_bps: 0,
+            samples: vec![SourceSample {
+                source: Source::Kraken,
+                price,
+                observed_at_ms: current_ms,
+                valid_until_ms: current_ms + 10_000,
+            }],
+        }
+    }
 
     #[tokio::test]
     async fn healthz_tracks_spot_freshness() {
@@ -231,7 +316,8 @@ mod tests {
             .spots
             .write()
             .unwrap()
-            .insert("ETH".into(), Spot::new(3200.0, now_ms(), 1).unwrap());
+            .spots
+            .insert("ETH".into(), spot("3200", 1));
         let (status, _) = healthz(State(state)).await;
         assert_eq!(status, StatusCode::OK);
     }
@@ -270,7 +356,7 @@ mod tests {
     #[tokio::test]
     async fn quote_signs_verifiable_payload() {
         let mut cfg = Config {
-            fee_pct: 0.1,
+            fee_bps: 10,
             ..Default::default()
         };
         cfg.oracle.assets.insert("ETH".into(), Default::default());
@@ -286,17 +372,22 @@ mod tests {
         {
             let mut spots = state.spots.write().unwrap();
             let observed_at_ms = now_ms();
-            spots.insert("ETH".into(), Spot::new(3200.0, observed_at_ms, 1).unwrap());
-            spots.insert("USDC".into(), Spot::new(1.0, observed_at_ms, 2).unwrap());
+            spots.published_at_ms = observed_at_ms;
+            spots.sequence = 2;
+            spots.spots.insert("ETH".into(), spot("3200", 2));
+            spots.spots.insert("USDC".into(), spot("1", 2));
         }
         let p = QuoteParams {
             from: "eth".into(),
             to: "usdc".into(),
-            amount: 2.0,
+            amount: "2".into(),
         };
 
         let q = quote(State(state.clone()), Query(p)).await.unwrap().0;
-        assert_eq!(q.amount_out, 2.0 * 3200.0 * 0.999); // fee applied
+        assert_eq!(q.price_e18, "3200000000000000000000");
+        assert_eq!(q.amount_in_e18, "2000000000000000000");
+        assert_eq!(q.amount_out_e18, "6393600000000000000000");
+        assert_eq!(q.fee_bps, 10);
         assert!(q.expires_at > now() && q.expires_at <= now() + 5);
         // The orderbook's check: recover the signer from the exact payload.
         assert_eq!(
@@ -305,7 +396,10 @@ mod tests {
         );
         assert_eq!(
             q.payload,
-            format!("kage-quote:ETH:USDC:2:{}:{}", q.amount_out, q.expires_at)
+            format!(
+                "kage-quote-v2:ETH:USDC:{}:{}:{}:10:{}",
+                q.price_e18, q.amount_in_e18, q.amount_out_e18, q.expires_at
+            )
         );
 
         // No key configured -> unavailable, never unsigned.
@@ -314,8 +408,25 @@ mod tests {
         let p = QuoteParams {
             from: "eth".into(),
             to: "usdc".into(),
-            amount: 2.0,
+            amount: "2".into(),
         };
         assert!(quote(State(no_key), Query(p)).await.is_err());
+    }
+
+    #[test]
+    fn quote_math_is_exact_and_floors_the_output() {
+        let one = PRICE_E18_SCALE;
+        assert_eq!(
+            mul_div(one, one, 3 * one).unwrap().to_string(),
+            "333333333333333333"
+        );
+        assert_eq!(
+            apply_fee_bps(U256::from(1_000_001_u64), 10)
+                .unwrap()
+                .to_string(),
+            "999000"
+        );
+        assert!(parse_amount_e18("1.0000000000000000001").is_none());
+        assert_eq!(parse_amount_e18("0.000000000000000001"), Some(1));
     }
 }

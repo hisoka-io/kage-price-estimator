@@ -5,7 +5,7 @@ use serde::Deserialize;
 use super::record;
 use crate::{
     config::OracleConfig,
-    domain::{now, Latest, Source},
+    domain::{now_ms, Latest, PriceE18, Source},
 };
 
 const INTERVAL: Duration = Duration::from_secs(2);
@@ -36,7 +36,14 @@ pub async fn poll(cfg: Arc<OracleConfig>, latest: Latest, client: reqwest::Clien
     loop {
         for (asset, pair) in &pairs {
             match fetch_price(&client, pair).await {
-                Ok(price) => record(&latest, asset, Source::Kraken, price, now()),
+                Ok(price) => record(
+                    &latest,
+                    asset,
+                    Source::Kraken,
+                    price,
+                    now_ms(),
+                    cfg.fast_staleness_secs.saturating_mul(1_000),
+                ),
                 Err(error) => tracing::warn!(pair, %error, "kraken: poll failed"),
             }
         }
@@ -44,7 +51,7 @@ pub async fn poll(cfg: Arc<OracleConfig>, latest: Latest, client: reqwest::Clien
     }
 }
 
-async fn fetch_price(client: &reqwest::Client, pair: &str) -> Result<f64, String> {
+async fn fetch_price(client: &reqwest::Client, pair: &str) -> Result<PriceE18, String> {
     let response = client
         .get(TICKER_URL)
         .query(&[("pair", pair)])
@@ -60,7 +67,7 @@ async fn fetch_price(client: &reqwest::Client, pair: &str) -> Result<f64, String
     decode_price(response)
 }
 
-fn decode_price(response: KrakenResponse) -> Result<f64, String> {
+fn decode_price(response: KrakenResponse) -> Result<PriceE18, String> {
     if !response.error.is_empty() {
         return Err(format!("api error: {}", response.error.join(", ")));
     }
@@ -79,9 +86,7 @@ fn decode_price(response: KrakenResponse) -> Result<f64, String> {
         .c
         .first()
         .ok_or_else(|| "ticker has no closing price".to_owned())?;
-    price
-        .parse()
-        .map_err(|_| format!("bad closing price {price:?}"))
+    PriceE18::parse_decimal(price).ok_or_else(|| format!("bad closing price {price:?}"))
 }
 
 #[cfg(test)]
@@ -94,7 +99,10 @@ mod tests {
             r#"{"error":[],"result":{"XETHZUSD":{"c":["2487.32000","0.03"]}}}"#,
         )
         .unwrap();
-        assert_eq!(decode_price(response), Ok(2487.32));
+        assert_eq!(
+            decode_price(response).unwrap(),
+            PriceE18::parse_decimal("2487.32").unwrap()
+        );
     }
 
     #[test]

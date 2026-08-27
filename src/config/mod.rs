@@ -8,8 +8,8 @@ pub struct Config {
     pub listen_addr: SocketAddr,
     /// How long a signed quote is executable. Keep <= the oracle freshness bound.
     pub quote_ttl_secs: u64,
-    /// Solver fee/spread (%) deducted from quote amount_out.
-    pub fee_pct: f64,
+    /// Solver fee/spread in basis points deducted from quote amount_out.
+    pub fee_bps: u16,
     pub oracle: OracleConfig,
 }
 
@@ -22,9 +22,8 @@ pub struct OracleConfig {
     pub tick_secs: u64,
     /// Staleness bound for Coinbase/Kraken; Chainlink uses per-feed `chainlink_heartbeat_secs`.
     pub fast_staleness_secs: u64,
-    /// Max spread (%) within which two sources count as agreeing; the median is only published
-    /// when a second source agrees with it. Keep >= 2x the widest Chainlink deviation threshold.
-    pub max_spread_pct: f64,
+    /// Max spread in basis points within which two sources count as agreeing.
+    pub max_spread_bps: u32,
     /// Assets by symbol (ETH, WBTC, ...); prices are asset/USD, cross-rates computed at quote time.
     pub assets: BTreeMap<String, AssetConfig>,
 }
@@ -62,7 +61,7 @@ impl Default for Config {
         Self {
             listen_addr: SocketAddr::from(([127, 0, 0, 1], 8081)),
             quote_ttl_secs: 5,
-            fee_pct: 0.0,
+            fee_bps: 0,
             oracle: OracleConfig::default(),
         }
     }
@@ -74,7 +73,7 @@ impl Default for OracleConfig {
             rpc_urls: Vec::new(),
             tick_secs: 1,
             fast_staleness_secs: 10,
-            max_spread_pct: 1.5,
+            max_spread_bps: 150,
             assets: BTreeMap::new(),
         }
     }
@@ -86,11 +85,11 @@ impl Default for OracleConfig {
 struct RawConfig {
     listen_addr: SocketAddr,
     quote_ttl_secs: u64,
-    fee_pct: f64,
+    fee_bps: u16,
     rpc_urls: Vec<String>,
     tick_secs: u64,
     fast_staleness_secs: u64,
-    max_spread_pct: f64,
+    max_spread_bps: u32,
     assets: BTreeMap<String, AssetConfig>,
 }
 
@@ -100,11 +99,11 @@ impl Default for RawConfig {
         Self {
             listen_addr: config.listen_addr,
             quote_ttl_secs: config.quote_ttl_secs,
-            fee_pct: config.fee_pct,
+            fee_bps: config.fee_bps,
             rpc_urls: config.oracle.rpc_urls,
             tick_secs: config.oracle.tick_secs,
             fast_staleness_secs: config.oracle.fast_staleness_secs,
-            max_spread_pct: config.oracle.max_spread_pct,
+            max_spread_bps: config.oracle.max_spread_bps,
             assets: config.oracle.assets,
         }
     }
@@ -115,12 +114,12 @@ impl From<RawConfig> for Config {
         Self {
             listen_addr: raw.listen_addr,
             quote_ttl_secs: raw.quote_ttl_secs,
-            fee_pct: raw.fee_pct,
+            fee_bps: raw.fee_bps,
             oracle: OracleConfig {
                 rpc_urls: raw.rpc_urls,
                 tick_secs: raw.tick_secs,
                 fast_staleness_secs: raw.fast_staleness_secs,
-                max_spread_pct: raw.max_spread_pct,
+                max_spread_bps: raw.max_spread_bps,
                 assets: raw.assets,
             },
         }
@@ -158,7 +157,9 @@ pub enum ConfigError {
     MissingRpcUrl(String),
     #[error("{0} must be > 0")]
     ZeroInterval(&'static str),
-    #[error("fee_pct must be in [0, 100)")]
+    #[error("at least one pricing asset must be configured")]
+    NoAssets,
+    #[error("fee_bps must be less than 10000")]
     BadFee,
 }
 
@@ -203,7 +204,7 @@ impl Config {
         if self.quote_ttl_secs == 0 {
             return Err(ConfigError::ZeroInterval("quote_ttl_secs"));
         }
-        if !(0.0..100.0).contains(&self.fee_pct) {
+        if self.fee_bps >= 10_000 {
             return Err(ConfigError::BadFee);
         }
         Ok(())
@@ -219,6 +220,9 @@ impl OracleConfig {
             if value == 0 {
                 return Err(ConfigError::ZeroInterval(name));
             }
+        }
+        if self.assets.is_empty() {
+            return Err(ConfigError::NoAssets);
         }
         for (symbol, asset) in &self.assets {
             if asset.source_count() < 2 {
@@ -246,17 +250,20 @@ mod tests {
     }
 
     #[test]
-    fn defaults_when_nothing_set() {
-        let cfg = Config::load_from(None, no_env).unwrap();
-        assert_eq!(cfg.listen_addr, "127.0.0.1:8081".parse().unwrap());
-        assert!(cfg.oracle.assets.is_empty());
+    fn empty_configuration_fails_closed() {
+        assert!(matches!(
+            Config::load_from(None, no_env),
+            Err(ConfigError::NoAssets)
+        ));
     }
 
     #[test]
     fn file_beats_defaults_env_beats_file() {
         let file = Some((
             "test.json".into(),
-            r#"{"listen_addr": "0.0.0.0:9000"}"#.into(),
+            r#"{"listen_addr": "0.0.0.0:9000", "assets": {"ETH": {
+                "coinbase_product": "ETH-USD", "kraken_pair": "ETHUSD"}}}"#
+                .into(),
         ));
         let cfg = Config::load_from(file.clone(), no_env).unwrap();
         assert_eq!(cfg.listen_addr, "0.0.0.0:9000".parse().unwrap());
@@ -287,6 +294,20 @@ mod tests {
         assert!(matches!(
             Config::load_from(file, no_env),
             Err(ConfigError::ZeroInterval("tick_secs"))
+        ));
+    }
+
+    #[test]
+    fn fee_must_be_less_than_one_hundred_percent() {
+        let file = Some((
+            "t.json".into(),
+            r#"{"fee_bps": 10000, "assets": {"ETH": {
+                "coinbase_product": "ETH-USD", "kraken_pair": "ETHUSD"}}}"#
+                .into(),
+        ));
+        assert!(matches!(
+            Config::load_from(file, no_env),
+            Err(ConfigError::BadFee)
         ));
     }
 

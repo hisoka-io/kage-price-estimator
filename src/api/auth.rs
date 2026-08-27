@@ -78,12 +78,12 @@ mod tests {
     #[test]
     fn sign_then_recover_roundtrips() {
         let (key, address) = parse_signing_key(&"07".repeat(32)).unwrap();
-        let message = "kage-quote:ETH:USDC:1:3200.5:1786200000";
+        let message = "kage-quote-v2:ETH:USDC:3200500000000000000000:1000000000000000000:3200500000000000000000:0:1786200000";
         let sig = sign_eip191(&key, message);
         assert_eq!(recover_eip191(message, &sig).unwrap(), address);
         // Tampered payload must not recover to the signer.
         assert_ne!(
-            recover_eip191("kage-quote:ETH:USDC:1:9999:1786200000", &sig).ok(),
+            recover_eip191("kage-quote-v2:ETH:USDC:3200500000000000000000:1000000000000000000:9999:0:1786200000", &sig).ok(),
             Some(address)
         );
     }

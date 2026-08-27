@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 
 use crate::{
     config::OracleConfig,
-    domain::{now, Latest, Source},
+    domain::{now_ms, Latest, PriceE18, Source, SourceSample},
 };
 
 pub(crate) fn add_pollers(
@@ -59,21 +59,31 @@ pub(crate) fn add_pollers(
     }
 }
 
-fn record(latest: &Latest, asset: &str, source: Source, price: f64, ts: u64) {
-    // Trust boundary: all pollers converge here. Rejecting non-finite and
-    // non-positive prices makes NaN/zero unreachable in quorum and quotes.
-    if !(price.is_finite() && price > 0.0) {
-        tracing::warn!(asset, ?source, price, "rejecting invalid price");
-        return;
-    }
+fn record(
+    latest: &Latest,
+    asset: &str,
+    source: Source,
+    price: PriceE18,
+    observed_at_ms: u64,
+    freshness_ms: u64,
+) {
     // A source timestamp ahead of our clock would make the sample pass the
     // staleness check forever; clamp it so freshness decays from now.
-    let ts = ts.min(now());
-    tracing::debug!(asset, ?source, price, ts, "sample");
+    let observed_at_ms = observed_at_ms.min(now_ms());
+    let valid_until_ms = observed_at_ms.saturating_add(freshness_ms);
+    tracing::debug!(asset, ?source, %price, observed_at_ms, valid_until_ms, "sample");
     latest
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert((asset.to_string(), source), (price, ts));
+        .insert(
+            (asset.to_string(), source),
+            SourceSample {
+                source,
+                price,
+                observed_at_ms,
+                valid_until_ms,
+            },
+        );
 }
 
 #[cfg(test)]
@@ -81,25 +91,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn record_rejects_invalid_prices() {
+    fn record_keeps_fixed_point_prices() {
         let latest = Latest::default();
-        for bad in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
-            record(&latest, "ETH", Source::Kraken, bad, 1);
-        }
-        assert!(latest.read().unwrap().is_empty());
-
-        record(&latest, "ETH", Source::Kraken, 3200.0, 1);
+        let price = PriceE18::parse_decimal("3200").unwrap();
+        record(&latest, "ETH", Source::Kraken, price, 1, 10_000);
         assert_eq!(
-            latest.read().unwrap().get(&("ETH".into(), Source::Kraken)),
-            Some(&(3200.0, 1))
+            latest
+                .read()
+                .unwrap()
+                .get(&("ETH".into(), Source::Kraken))
+                .unwrap()
+                .price,
+            price
         );
     }
 
     #[test]
     fn record_clamps_future_timestamps() {
         let latest = Latest::default();
-        record(&latest, "ETH", Source::Kraken, 3200.0, now() + 3600);
-        let (_, ts) = latest.read().unwrap()[&("ETH".into(), Source::Kraken)];
-        assert!(ts <= now());
+        let price = PriceE18::parse_decimal("3200").unwrap();
+        record(
+            &latest,
+            "ETH",
+            Source::Kraken,
+            price,
+            now_ms() + 3_600_000,
+            10_000,
+        );
+        let sample = latest.read().unwrap()[&("ETH".into(), Source::Kraken)];
+        assert!(sample.observed_at_ms <= now_ms());
     }
 }

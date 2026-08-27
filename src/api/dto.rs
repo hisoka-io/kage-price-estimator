@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 pub struct QuoteParams {
     pub from: String,
     pub to: String,
-    pub amount: f64,
+    /// Positive decimal amount with at most 18 fractional digits.
+    pub amount: String,
 }
 
 #[derive(Deserialize)]
@@ -18,12 +19,15 @@ pub struct FeedParams {
 pub struct QuoteResponse {
     pub from: String,
     pub to: String,
-    pub price: f64,
-    pub amount_in: f64,
-    /// Net of fee_pct.
-    pub amount_out: f64,
+    /// Cross-rate with 18 implied decimals, encoded as a JSON string.
+    pub price_e18: String,
+    /// Input amount with 18 implied decimals, encoded as a JSON string.
+    pub amount_in_e18: String,
+    /// Net output amount with 18 implied decimals, encoded as a JSON string.
+    pub amount_out_e18: String,
+    pub fee_bps: u16,
     pub expires_at: u64,
-    /// "kage-quote:<from>:<to>:<amount_in>:<amount_out>:<expires_at>"
+    /// "kage-quote-v2:<from>:<to>:<price_e18>:<amount_in_e18>:<amount_out_e18>:<fee_bps>:<expires_at>"
     pub payload: String,
     /// 65-byte r||s||v hex, personal_sign'ed by the server key.
     pub signature: String,
