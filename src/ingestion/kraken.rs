@@ -19,8 +19,10 @@ struct KrakenResponse {
 
 #[derive(Deserialize)]
 struct KrakenTicker {
-    /// Closing price and lot volume.
-    c: Vec<String>,
+    /// Ask price, whole lot volume, lot volume.
+    a: Vec<String>,
+    /// Bid price, whole lot volume, lot volume.
+    b: Vec<String>,
 }
 
 pub async fn poll(cfg: Arc<OracleConfig>, latest: Latest, client: reqwest::Client) {
@@ -82,11 +84,21 @@ fn decode_price(response: KrakenResponse) -> Result<PriceE18, String> {
         .into_values()
         .next()
         .expect("length checked");
-    let price = ticker
-        .c
+    let ask = ticker
+        .a
         .first()
-        .ok_or_else(|| "ticker has no closing price".to_owned())?;
-    PriceE18::parse_decimal(price).ok_or_else(|| format!("bad closing price {price:?}"))
+        .ok_or_else(|| "ticker has no ask price".to_owned())?;
+    let bid = ticker
+        .b
+        .first()
+        .ok_or_else(|| "ticker has no bid price".to_owned())?;
+    let ask = PriceE18::parse_decimal(ask).ok_or_else(|| format!("bad ask price {ask:?}"))?;
+    let bid = PriceE18::parse_decimal(bid).ok_or_else(|| format!("bad bid price {bid:?}"))?;
+    if bid > ask {
+        return Err(format!("crossed ticker: bid {} exceeds ask {}", bid, ask));
+    }
+    bid.midpoint(ask)
+        .ok_or_else(|| "bid/ask midpoint overflow".to_owned())
 }
 
 #[cfg(test)]
@@ -96,7 +108,7 @@ mod tests {
     #[test]
     fn decodes_public_ticker_response() {
         let response = serde_json::from_str(
-            r#"{"error":[],"result":{"XETHZUSD":{"c":["2487.32000","0.03"]}}}"#,
+            r#"{"error":[],"result":{"XETHZUSD":{"a":["2487.42","1","1"],"b":["2487.22","1","1"],"c":["9999","0.03"]}}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -113,9 +125,14 @@ mod tests {
             .unwrap_err()
             .contains("Unknown asset pair"));
 
-        let missing = serde_json::from_str(r#"{"error":[],"result":{"ETHUSD":{"c":[]}}}"#).unwrap();
-        assert!(decode_price(missing)
-            .unwrap_err()
-            .contains("no closing price"));
+        let missing =
+            serde_json::from_str(r#"{"error":[],"result":{"ETHUSD":{"a":[],"b":["2487.22"]}}}"#)
+                .unwrap();
+        assert!(decode_price(missing).unwrap_err().contains("no ask price"));
+
+        let crossed =
+            serde_json::from_str(r#"{"error":[],"result":{"ETHUSD":{"a":["2487"],"b":["2488"]}}}"#)
+                .unwrap();
+        assert!(decode_price(crossed).unwrap_err().contains("crossed"));
     }
 }

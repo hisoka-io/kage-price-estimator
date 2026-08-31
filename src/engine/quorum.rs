@@ -1,5 +1,15 @@
 use crate::domain::{PriceE18, SourceSample};
 
+mod wide {
+    #![allow(clippy::assign_op_pattern, clippy::manual_div_ceil)]
+
+    uint::construct_uint! {
+        pub struct U256(4);
+    }
+}
+
+use wide::U256;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Quorum {
     pub price: PriceE18,
@@ -10,11 +20,11 @@ pub struct Quorum {
 }
 
 fn spread_bps(lo: PriceE18, hi: PriceE18) -> u32 {
-    let lo = lo.raw();
-    let hi = hi.raw();
-    let numerator = hi.saturating_sub(lo).saturating_mul(20_000);
-    let denominator = lo.saturating_add(hi);
-    u32::try_from(numerator / denominator).unwrap_or(u32::MAX)
+    let lo = U256::from(lo.raw());
+    let hi = U256::from(hi.raw());
+    // Wide arithmetic is required here: PriceE18 itself may occupy all 128
+    // bits, and saturation would underestimate the spread at the boundary.
+    ((hi - lo) * U256::from(20_000_u32) / (lo + hi)).as_u32()
 }
 
 /// A price is published only when at least two source samples agree. Outliers
@@ -132,6 +142,21 @@ mod tests {
                 sample(Source::Chainlink, 330_000),
             ],
             150,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn spread_does_not_saturate_near_u128_max() {
+        let lo = PriceE18::new(u128::MAX / 4).unwrap();
+        let hi = PriceE18::new(u128::MAX).unwrap();
+        assert_eq!(spread_bps(lo, hi), 12_000);
+        assert!(median_spot(
+            &[
+                sample(Source::Coinbase, lo.raw()),
+                sample(Source::Kraken, hi.raw()),
+            ],
+            11_999,
         )
         .is_none());
     }

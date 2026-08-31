@@ -1,5 +1,4 @@
-#[cfg(feature = "server")]
-pub mod api;
+pub mod calculation;
 pub mod config;
 pub mod domain;
 pub mod engine;

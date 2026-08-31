@@ -1,30 +1,19 @@
-use std::{collections::BTreeMap, net::SocketAddr};
+use std::collections::BTreeMap;
 
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 
-/// Loaded from the JSON file in `KAGE_PRICING_CONFIG` (optional), then overridden by `KAGE_PRICING_*` env vars.
-#[derive(Debug, Clone)]
-pub struct Config {
-    pub listen_addr: SocketAddr,
-    /// How long a signed quote is executable. Keep <= the oracle freshness bound.
-    pub quote_ttl_secs: u64,
-    /// Solver fee/spread in basis points deducted from quote amount_out.
-    pub fee_bps: u16,
-    pub oracle: OracleConfig,
-}
-
-/// Source and aggregation settings reusable by both the HTTP server and an embedded solver oracle.
+/// Source and aggregation settings embedded independently by an orderbook or solver.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct OracleConfig {
-    /// JSON-RPC endpoints for Chainlink reads, tried in order; must match the `chainlink_feed` chain.
+    /// JSON-RPC endpoints for Chainlink reads, tried in order; must match the feed chain.
     pub rpc_urls: Vec<String>,
     pub tick_secs: u64,
     /// Staleness bound for Coinbase/Kraken; Chainlink uses per-feed `chainlink_heartbeat_secs`.
     pub fast_staleness_secs: u64,
-    /// Max spread in basis points within which two sources count as agreeing.
+    /// Maximum spread in basis points within which two sources count as agreeing.
     pub max_spread_bps: u32,
-    /// Assets by symbol (ETH, WBTC, ...); prices are asset/USD, cross-rates computed at quote time.
+    /// Assets keyed by normalized symbol (ETH, USDC, ...).
     pub assets: BTreeMap<String, AssetConfig>,
 }
 
@@ -56,17 +45,6 @@ impl AssetConfig {
     }
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            listen_addr: SocketAddr::from(([127, 0, 0, 1], 8081)),
-            quote_ttl_secs: 5,
-            fee_bps: 0,
-            oracle: OracleConfig::default(),
-        }
-    }
-}
-
 impl Default for OracleConfig {
     fn default() -> Self {
         Self {
@@ -79,76 +57,8 @@ impl Default for OracleConfig {
     }
 }
 
-/// Flat on-disk server format retained for compatibility with existing config files.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, default)]
-struct RawConfig {
-    listen_addr: SocketAddr,
-    quote_ttl_secs: u64,
-    fee_bps: u16,
-    rpc_urls: Vec<String>,
-    tick_secs: u64,
-    fast_staleness_secs: u64,
-    max_spread_bps: u32,
-    assets: BTreeMap<String, AssetConfig>,
-}
-
-impl Default for RawConfig {
-    fn default() -> Self {
-        let config = Config::default();
-        Self {
-            listen_addr: config.listen_addr,
-            quote_ttl_secs: config.quote_ttl_secs,
-            fee_bps: config.fee_bps,
-            rpc_urls: config.oracle.rpc_urls,
-            tick_secs: config.oracle.tick_secs,
-            fast_staleness_secs: config.oracle.fast_staleness_secs,
-            max_spread_bps: config.oracle.max_spread_bps,
-            assets: config.oracle.assets,
-        }
-    }
-}
-
-impl From<RawConfig> for Config {
-    fn from(raw: RawConfig) -> Self {
-        Self {
-            listen_addr: raw.listen_addr,
-            quote_ttl_secs: raw.quote_ttl_secs,
-            fee_bps: raw.fee_bps,
-            oracle: OracleConfig {
-                rpc_urls: raw.rpc_urls,
-                tick_secs: raw.tick_secs,
-                fast_staleness_secs: raw.fast_staleness_secs,
-                max_spread_bps: raw.max_spread_bps,
-                assets: raw.assets,
-            },
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for Config {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        RawConfig::deserialize(deserializer).map(Into::into)
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
-    #[error("reading config file {path}: {source}")]
-    Read {
-        path: String,
-        source: std::io::Error,
-    },
-    #[error("parsing config file {path}: {source}")]
-    Parse {
-        path: String,
-        source: serde_json::Error,
-    },
-    #[error("invalid env var {key}: {reason}")]
-    Env { key: String, reason: String },
     #[error("asset {0}: needs at least 2 sources (quorum can never be met with fewer)")]
     TooFewSources(String),
     #[error("asset {0}: chainlink_feed requires chainlink_heartbeat_secs")]
@@ -159,56 +69,6 @@ pub enum ConfigError {
     ZeroInterval(&'static str),
     #[error("at least one pricing asset must be configured")]
     NoAssets,
-    #[error("fee_bps must be less than 10000")]
-    BadFee,
-}
-
-impl Config {
-    pub fn load() -> Result<Self, ConfigError> {
-        let file = match std::env::var("KAGE_PRICING_CONFIG") {
-            Ok(path) => {
-                let contents =
-                    std::fs::read_to_string(&path).map_err(|source| ConfigError::Read {
-                        path: path.clone(),
-                        source,
-                    })?;
-                Some((path, contents))
-            }
-            Err(_) => None,
-        };
-        Self::load_from(file, |key| std::env::var(key).ok())
-    }
-
-    /// Env beats file beats defaults; split from `load` so precedence is testable without process env.
-    fn load_from(
-        file: Option<(String, String)>,
-        env: impl Fn(&str) -> Option<String>,
-    ) -> Result<Self, ConfigError> {
-        let mut cfg = match file {
-            Some((path, contents)) => serde_json::from_str::<Self>(&contents)
-                .map_err(|source| ConfigError::Parse { path, source })?,
-            None => Self::default(),
-        };
-        if let Some(v) = env("KAGE_PRICING_LISTEN_ADDR") {
-            cfg.listen_addr = v.parse().map_err(|e| ConfigError::Env {
-                key: "KAGE_PRICING_LISTEN_ADDR".into(),
-                reason: format!("{e}: {v:?}"),
-            })?;
-        }
-        cfg.validate()?;
-        Ok(cfg)
-    }
-
-    fn validate(&self) -> Result<(), ConfigError> {
-        self.oracle.validate()?;
-        if self.quote_ttl_secs == 0 {
-            return Err(ConfigError::ZeroInterval("quote_ttl_secs"));
-        }
-        if self.fee_bps >= 10_000 {
-            return Err(ConfigError::BadFee);
-        }
-        Ok(())
-    }
 }
 
 impl OracleConfig {
@@ -245,107 +105,67 @@ impl OracleConfig {
 mod tests {
     use super::*;
 
-    fn no_env(_: &str) -> Option<String> {
-        None
-    }
-
     #[test]
     fn empty_configuration_fails_closed() {
-        assert!(matches!(
-            Config::load_from(None, no_env),
+        assert_eq!(
+            OracleConfig::default().validate(),
             Err(ConfigError::NoAssets)
-        ));
+        );
     }
 
     #[test]
-    fn file_beats_defaults_env_beats_file() {
-        let file = Some((
-            "test.json".into(),
-            r#"{"listen_addr": "0.0.0.0:9000", "assets": {"ETH": {
-                "coinbase_product": "ETH-USD", "kraken_pair": "ETHUSD"}}}"#
-                .into(),
-        ));
-        let cfg = Config::load_from(file.clone(), no_env).unwrap();
-        assert_eq!(cfg.listen_addr, "0.0.0.0:9000".parse().unwrap());
+    fn unknown_fields_are_rejected() {
+        assert!(serde_json::from_str::<OracleConfig>(r#"{"nope":1}"#).is_err());
+    }
 
-        let cfg = Config::load_from(file, |k| {
-            (k == "KAGE_PRICING_LISTEN_ADDR").then(|| "127.0.0.1:7777".into())
-        })
+    #[test]
+    fn zero_intervals_are_rejected() {
+        let config: OracleConfig = serde_json::from_str(
+            r#"{"tick_secs":0,"assets":{"ETH":{
+                "coinbase_product":"ETH-USD","kraken_pair":"ETHUSD"}}}"#,
+        )
         .unwrap();
-        assert_eq!(cfg.listen_addr, "127.0.0.1:7777".parse().unwrap());
-    }
-
-    #[test]
-    fn unknown_file_key_and_bad_env_are_errors() {
-        let file = Some(("test.json".into(), r#"{"nope": 1}"#.into()));
-        assert!(matches!(
-            Config::load_from(file, no_env),
-            Err(ConfigError::Parse { .. })
-        ));
-        assert!(matches!(
-            Config::load_from(None, |_| Some("not-an-addr".into())),
-            Err(ConfigError::Env { .. })
-        ));
-    }
-
-    #[test]
-    fn zero_intervals_rejected() {
-        let file = Some(("t.json".into(), r#"{"tick_secs": 0}"#.into()));
-        assert!(matches!(
-            Config::load_from(file, no_env),
+        assert_eq!(
+            config.validate(),
             Err(ConfigError::ZeroInterval("tick_secs"))
-        ));
+        );
     }
 
     #[test]
-    fn fee_must_be_less_than_one_hundred_percent() {
-        let file = Some((
-            "t.json".into(),
-            r#"{"fee_bps": 10000, "assets": {"ETH": {
-                "coinbase_product": "ETH-USD", "kraken_pair": "ETHUSD"}}}"#
-                .into(),
-        ));
+    fn validates_source_quorum_and_chainlink_requirements() {
+        let one_source: OracleConfig =
+            serde_json::from_str(r#"{"assets":{"ETH":{"coinbase_product":"ETH-USD"}}}"#).unwrap();
         assert!(matches!(
-            Config::load_from(file, no_env),
-            Err(ConfigError::BadFee)
-        ));
-    }
-
-    #[test]
-    fn asset_validation() {
-        let one_source = r#"{"assets": {"ETH": {"coinbase_product": "ETH-USD"}}}"#;
-        assert!(matches!(
-            Config::load_from(Some(("t.json".into(), one_source.into())), no_env),
+            one_source.validate(),
             Err(ConfigError::TooFewSources(_))
         ));
 
-        let no_heartbeat = r#"{"rpc_urls": ["http://x"], "assets": {"ETH": {
-            "coinbase_product": "ETH-USD", "chainlink_feed": "0xabc"}}}"#;
+        let no_heartbeat: OracleConfig = serde_json::from_str(
+            r#"{"rpc_urls":["http://x"],"assets":{"ETH":{
+                "coinbase_product":"ETH-USD","chainlink_feed":"0xabc"}}}"#,
+        )
+        .unwrap();
         assert!(matches!(
-            Config::load_from(Some(("t.json".into(), no_heartbeat.into())), no_env),
+            no_heartbeat.validate(),
             Err(ConfigError::MissingHeartbeat(_))
         ));
 
-        let no_rpc = r#"{"assets": {"ETH": {"coinbase_product": "ETH-USD",
-            "chainlink_feed": "0xabc", "chainlink_heartbeat_secs": 3900}}}"#;
+        let no_rpc: OracleConfig = serde_json::from_str(
+            r#"{"assets":{"ETH":{"coinbase_product":"ETH-USD",
+                "chainlink_feed":"0xabc","chainlink_heartbeat_secs":3900}}}"#,
+        )
+        .unwrap();
         assert!(matches!(
-            Config::load_from(Some(("t.json".into(), no_rpc.into())), no_env),
+            no_rpc.validate(),
             Err(ConfigError::MissingRpcUrl(_))
         ));
 
-        let ok = r#"{"assets": {"ETH": {"coinbase_product": "ETH-USD",
-            "kraken_pair": "ETHUSD"}}}"#;
-        let cfg = Config::load_from(Some(("t.json".into(), ok.into())), no_env).unwrap();
-        assert_eq!(cfg.oracle.assets["ETH"].source_count(), 2);
-    }
-
-    #[test]
-    fn oracle_config_deserializes_without_server_settings() {
-        let oracle: OracleConfig = serde_json::from_str(
-            r#"{"assets":{"ETH":{"coinbase_product":"ETH-USD","kraken_pair":"ETHUSD"}}}"#,
+        let valid: OracleConfig = serde_json::from_str(
+            r#"{"assets":{"ETH":{"coinbase_product":"ETH-USD",
+                "kraken_pair":"ETHUSD"}}}"#,
         )
         .unwrap();
-        oracle.validate().unwrap();
-        assert_eq!(oracle.assets["ETH"].source_count(), 2);
+        valid.validate().unwrap();
+        assert_eq!(valid.assets["ETH"].source_count(), 2);
     }
 }

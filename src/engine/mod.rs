@@ -8,7 +8,7 @@ use tokio::task::JoinSet;
 
 use crate::{
     config::OracleConfig,
-    domain::{now_ms, FeedTx, Latest, PriceSnapshot, Source, Spot, Spots, Tick},
+    domain::{now_ms, Latest, PriceSnapshot, Source, Spot, Spots},
 };
 
 pub(crate) fn add_aggregator(
@@ -16,7 +16,6 @@ pub(crate) fn add_aggregator(
     cfg: Arc<OracleConfig>,
     latest: Latest,
     spots: Spots,
-    feed: FeedTx,
 ) {
     tasks.spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(cfg.tick_secs));
@@ -86,24 +85,10 @@ pub(crate) fn add_aggregator(
                 published_at_ms,
                 spots: next,
             };
-            {
-                let mut current = spots
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *current = snapshot.clone();
-            }
-
-            for (asset, spot) in snapshot.spots {
-                let _ = feed.send(Tick {
-                    asset,
-                    price_e18: spot.price.to_string(),
-                    observed_at_ms: spot.observed_at_ms,
-                    valid_until_ms: spot.valid_until_ms,
-                    sequence,
-                    sources: spot.samples.iter().map(|sample| sample.source).collect(),
-                    spread_bps: spot.spread_bps,
-                });
-            }
+            let mut current = spots
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *current = snapshot;
         }
         #[allow(unreachable_code)]
         "aggregator"

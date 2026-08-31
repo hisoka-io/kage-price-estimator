@@ -1,0 +1,38 @@
+[
+  {
+    "name": "quarter ETH to USDC at 10 bps",
+    "amount_in": "250000000000000000",
+    "decimals_in": 18,
+    "decimals_out": 6,
+    "price_in_e18": "4000000000000000000000",
+    "price_out_e18": "1000000000000000000",
+    "fee_bps": 10,
+    "gross_amount_out": "1000000000",
+    "fee_amount": "1000000",
+    "amount_out": "999000000"
+  },
+  {
+    "name": "ten USDC to ETH",
+    "amount_in": "10000000",
+    "decimals_in": 6,
+    "decimals_out": 18,
+    "price_in_e18": "1000000000000000000",
+    "price_out_e18": "4000000000000000000000",
+    "fee_bps": 0,
+    "gross_amount_out": "2500000000000000",
+    "fee_amount": "0",
+    "amount_out": "2500000000000000"
+  },
+  {
+    "name": "conversion and fee both round down",
+    "amount_in": "1000000",
+    "decimals_in": 6,
+    "decimals_out": 6,
+    "price_in_e18": "1000000000000000000",
+    "price_out_e18": "3000000000000000000",
+    "fee_bps": 10,
+    "gross_amount_out": "333333",
+    "fee_amount": "334",
+    "amount_out": "332999"
+  }
+]

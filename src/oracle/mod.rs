@@ -1,4 +1,4 @@
-//! Reusable pricing runtime for the HTTP server and solver.
+//! Reusable embedded pricing runtime for orderbooks and solvers.
 
 use std::sync::Arc;
 
@@ -11,19 +11,12 @@ use crate::{
     engine, ingestion,
 };
 
-#[cfg(feature = "server")]
-use crate::domain::FeedTx;
-
-const FEED_CAPACITY: usize = 256;
-
 pub struct PricingOracle;
 
 #[derive(Clone)]
 pub struct PricingHandle {
     cfg: Arc<OracleConfig>,
     spots: Spots,
-    #[cfg(feature = "server")]
-    feed: FeedTx,
 }
 
 pub struct OracleRuntime {
@@ -83,21 +76,12 @@ impl PricingOracle {
 
         let latest: Latest = Default::default();
         let spots: Spots = Default::default();
-        let (feed, _) = tokio::sync::broadcast::channel(FEED_CAPACITY);
         let mut tasks = JoinSet::new();
 
         ingestion::add_pollers(&mut tasks, cfg.clone(), latest.clone());
-        engine::add_aggregator(&mut tasks, cfg.clone(), latest, spots.clone(), feed.clone());
+        engine::add_aggregator(&mut tasks, cfg.clone(), latest, spots.clone());
 
-        Ok((
-            PricingHandle {
-                cfg,
-                spots,
-                #[cfg(feature = "server")]
-                feed,
-            },
-            OracleRuntime { tasks },
-        ))
+        Ok((PricingHandle { cfg, spots }, OracleRuntime { tasks }))
     }
 }
 
@@ -174,16 +158,6 @@ impl PricingHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
-
-    #[cfg(feature = "server")]
-    pub fn spots(&self) -> Spots {
-        self.spots.clone()
-    }
-
-    #[cfg(feature = "server")]
-    pub fn feed_sender(&self) -> FeedTx {
-        self.feed.clone()
-    }
 }
 
 impl OracleRuntime {
@@ -219,13 +193,9 @@ mod tests {
         let mut cfg = OracleConfig::default();
         cfg.assets.insert("ETH".into(), AssetConfig::default());
         cfg.assets.insert("USDC".into(), AssetConfig::default());
-        #[cfg(feature = "server")]
-        let (feed, _) = tokio::sync::broadcast::channel(8);
         PricingHandle {
             cfg: Arc::new(cfg),
             spots: Default::default(),
-            #[cfg(feature = "server")]
-            feed,
         }
     }
 

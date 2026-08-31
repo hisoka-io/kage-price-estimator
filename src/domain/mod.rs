@@ -5,9 +5,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(feature = "server")]
-use crate::config::Config;
-
 pub const PRICE_E18_SCALE: u128 = 1_000_000_000_000_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -138,30 +135,6 @@ pub struct PairSnapshot {
 /// One lock protects the complete multi-asset snapshot, so pair reads cannot mix ticks.
 pub type Spots = Arc<RwLock<PriceSnapshot>>;
 
-/// One aggregated spot price, as broadcast to /feed subscribers.
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct Tick {
-    pub asset: String,
-    pub price_e18: String,
-    pub observed_at_ms: u64,
-    pub valid_until_ms: u64,
-    pub sequence: u64,
-    pub sources: Vec<Source>,
-    pub spread_bps: u32,
-}
-
-pub type FeedTx = tokio::sync::broadcast::Sender<Tick>;
-
-#[cfg(feature = "server")]
-#[derive(Clone)]
-pub struct AppState {
-    pub cfg: Arc<Config>,
-    pub spots: Spots,
-    pub feed: FeedTx,
-    pub feed_token: Option<Arc<str>>,
-    pub signer: Option<Arc<k256::ecdsa::SigningKey>>,
-}
-
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -169,11 +142,6 @@ pub fn now_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
-}
-
-#[cfg(feature = "server")]
-pub fn now() -> u64 {
-    now_ms() / 1_000
 }
 
 #[cfg(test)]

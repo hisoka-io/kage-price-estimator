@@ -1,11 +1,8 @@
 {
-  "listen_addr": "127.0.0.1:8081",
   "rpc_urls": ["https://ethereum-rpc.publicnode.com", "https://eth.drpc.org"],
   "tick_secs": 1,
   "fast_staleness_secs": 15,
   "max_spread_bps": 150,
-  "quote_ttl_secs": 10,
-  "fee_bps": 0,
   "assets": {
     "ETH": {
       "coinbase_product": "ETH-USD",
