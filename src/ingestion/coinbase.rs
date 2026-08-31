@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use serde::Deserialize;
 
-use super::record;
+use super::{poll_delay, record};
 use crate::{
     config::OracleConfig,
     domain::{now_ms, Latest, PriceE18, Source},
@@ -27,21 +27,50 @@ pub async fn poll(cfg: Arc<OracleConfig>, latest: Latest, client: reqwest::Clien
     if products.is_empty() {
         return;
     }
+    let freshness_ms = cfg.fast_staleness_secs.saturating_mul(1_000);
+    let mut workers = tokio::task::JoinSet::new();
+    for (asset, product) in products {
+        let latest = latest.clone();
+        let client = client.clone();
+        workers.spawn(async move {
+            poll_product(asset, product, freshness_ms, latest, client).await;
+        });
+    }
+    if let Some(result) = workers.join_next().await {
+        match result {
+            Ok(()) => tracing::error!("coinbase: poll worker exited unexpectedly"),
+            Err(error) => tracing::error!(error = %error, "coinbase: poll worker failed"),
+        }
+    }
+}
+
+async fn poll_product(
+    asset: String,
+    product: String,
+    freshness_ms: u64,
+    latest: Latest,
+    client: reqwest::Client,
+) {
+    let mut consecutive_failures = 0_u32;
     loop {
-        for (asset, product) in &products {
-            match fetch_price(&client, product).await {
-                Ok(price) => record(
+        match fetch_price(&client, &product).await {
+            Ok(price) => {
+                consecutive_failures = 0;
+                record(
                     &latest,
-                    asset,
+                    &asset,
                     Source::Coinbase,
                     price,
                     now_ms(),
-                    cfg.fast_staleness_secs.saturating_mul(1_000),
-                ),
-                Err(e) => tracing::warn!(product, error = %e, "coinbase: poll failed"),
+                    freshness_ms,
+                );
+            }
+            Err(error) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                tracing::warn!(product, %error, consecutive_failures, "coinbase: poll failed");
             }
         }
-        tokio::time::sleep(INTERVAL).await;
+        tokio::time::sleep(poll_delay(INTERVAL, consecutive_failures, &product)).await;
     }
 }
 

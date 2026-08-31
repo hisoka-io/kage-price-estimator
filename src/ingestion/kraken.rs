@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use serde::Deserialize;
 
-use super::record;
+use super::{poll_delay, record};
 use crate::{
     config::OracleConfig,
     domain::{now_ms, Latest, PriceE18, Source},
@@ -35,21 +35,50 @@ pub async fn poll(cfg: Arc<OracleConfig>, latest: Latest, client: reqwest::Clien
         return;
     }
 
+    let freshness_ms = cfg.fast_staleness_secs.saturating_mul(1_000);
+    let mut workers = tokio::task::JoinSet::new();
+    for (asset, pair) in pairs {
+        let latest = latest.clone();
+        let client = client.clone();
+        workers.spawn(async move {
+            poll_pair(asset, pair, freshness_ms, latest, client).await;
+        });
+    }
+    if let Some(result) = workers.join_next().await {
+        match result {
+            Ok(()) => tracing::error!("kraken: poll worker exited unexpectedly"),
+            Err(error) => tracing::error!(error = %error, "kraken: poll worker failed"),
+        }
+    }
+}
+
+async fn poll_pair(
+    asset: String,
+    pair: String,
+    freshness_ms: u64,
+    latest: Latest,
+    client: reqwest::Client,
+) {
+    let mut consecutive_failures = 0_u32;
     loop {
-        for (asset, pair) in &pairs {
-            match fetch_price(&client, pair).await {
-                Ok(price) => record(
+        match fetch_price(&client, &pair).await {
+            Ok(price) => {
+                consecutive_failures = 0;
+                record(
                     &latest,
-                    asset,
+                    &asset,
                     Source::Kraken,
                     price,
                     now_ms(),
-                    cfg.fast_staleness_secs.saturating_mul(1_000),
-                ),
-                Err(error) => tracing::warn!(pair, %error, "kraken: poll failed"),
+                    freshness_ms,
+                );
+            }
+            Err(error) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                tracing::warn!(pair, %error, consecutive_failures, "kraken: poll failed");
             }
         }
-        tokio::time::sleep(INTERVAL).await;
+        tokio::time::sleep(poll_delay(INTERVAL, consecutive_failures, &pair)).await;
     }
 }
 

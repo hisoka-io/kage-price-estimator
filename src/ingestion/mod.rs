@@ -5,7 +5,7 @@ mod chainlink;
 mod coinbase;
 mod kraken;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use tokio::task::JoinSet;
 
@@ -86,6 +86,23 @@ fn record(
         );
 }
 
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+const MAX_JITTER_MS: u64 = 500;
+
+fn poll_delay(base: Duration, consecutive_failures: u32, key: &str) -> Duration {
+    let exponent = consecutive_failures.saturating_sub(1).min(4);
+    let multiplier = 1_u32 << exponent;
+    let backoff = base.saturating_mul(multiplier).min(MAX_RETRY_DELAY);
+    backoff.saturating_add(Duration::from_millis(jitter_ms(key)))
+}
+
+fn jitter_ms(key: &str) -> u64 {
+    let key_hash = key.bytes().fold(0_u64, |hash, byte| {
+        hash.wrapping_mul(16777619).wrapping_add(u64::from(byte))
+    });
+    (now_ms() ^ u64::from(std::process::id()) ^ key_hash) % (MAX_JITTER_MS + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +137,16 @@ mod tests {
         );
         let sample = latest.read().unwrap()[&("ETH".into(), Source::Kraken)];
         assert!(sample.observed_at_ms <= now_ms());
+    }
+
+    #[test]
+    fn retry_delay_is_capped_and_jittered() {
+        let first = poll_delay(Duration::from_secs(2), 1, "ETH");
+        assert!(first >= Duration::from_secs(2));
+        assert!(first <= Duration::from_millis(2_500));
+
+        let capped = poll_delay(Duration::from_secs(12), u32::MAX, "ETH");
+        assert!(capped >= MAX_RETRY_DELAY);
+        assert!(capped <= MAX_RETRY_DELAY + Duration::from_millis(MAX_JITTER_MS));
     }
 }

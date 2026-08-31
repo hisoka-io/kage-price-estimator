@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use serde::Deserialize;
 
-use super::record;
+use super::{poll_delay, record};
 use crate::{
     config::OracleConfig,
     domain::{Latest, PriceE18, Source},
@@ -35,36 +35,85 @@ pub async fn poll(cfg: Arc<OracleConfig>, latest: Latest, client: reqwest::Clien
     if feeds.is_empty() || cfg.rpc_urls.is_empty() {
         return; // validate() guarantees feeds always come with rpc_urls
     }
+    let mut workers = tokio::task::JoinSet::new();
+    for (asset, feed, decimals, heartbeat_secs) in feeds {
+        let rpc_urls = cfg.rpc_urls.clone();
+        let latest = latest.clone();
+        let client = client.clone();
+        workers.spawn(async move {
+            poll_feed(
+                asset,
+                feed,
+                decimals,
+                heartbeat_secs,
+                rpc_urls,
+                latest,
+                client,
+            )
+            .await;
+        });
+    }
+    if let Some(result) = workers.join_next().await {
+        match result {
+            Ok(()) => tracing::error!("chainlink: poll worker exited unexpectedly"),
+            Err(error) => tracing::error!(error = %error, "chainlink: poll worker failed"),
+        }
+    }
+}
+
+async fn poll_feed(
+    asset: String,
+    feed: String,
+    decimals: u32,
+    heartbeat_secs: u64,
+    rpc_urls: Vec<String>,
+    latest: Latest,
+    client: reqwest::Client,
+) {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "eth_call",
+        "params": [{"to": feed, "data": "0xfeaf968c"}, "latest"],
+    });
+    let mut consecutive_failures = 0_u32;
     loop {
-        for (asset, feed, decimals, heartbeat_secs) in &feeds {
-            let body = serde_json::json!({
-                "jsonrpc": "2.0", "id": 1, "method": "eth_call",
-                "params": [{"to": feed, "data": "0xfeaf968c"}, "latest"],
-            });
-            // Try each RPC in order until one yields a decodable answer.
-            let mut done = false;
-            for rpc_url in &cfg.rpc_urls {
-                match eth_call(&client, rpc_url, &body, *decimals).await {
-                    Ok((price, updated_at)) => {
-                        record(
-                            &latest,
-                            asset,
-                            Source::Chainlink,
-                            price,
-                            updated_at.saturating_mul(1_000),
-                            heartbeat_secs.saturating_mul(1_000),
-                        );
-                        done = true;
-                        break;
-                    }
-                    Err(e) => tracing::warn!(asset, rpc_url, error = %e, "chainlink: rpc failed"),
+        let mut sample = None;
+        for (rpc_endpoint, rpc_url) in rpc_urls.iter().enumerate() {
+            match eth_call(&client, rpc_url, &body, decimals).await {
+                Ok(value) => {
+                    sample = Some(value);
+                    break;
                 }
-            }
-            if !done {
-                tracing::warn!(asset, "chainlink: all rpc urls failed");
+                Err(error) => tracing::warn!(
+                    asset,
+                    rpc_endpoint,
+                    %error,
+                    "chainlink: rpc failed"
+                ),
             }
         }
-        tokio::time::sleep(INTERVAL).await;
+
+        match sample {
+            Some((price, updated_at)) => {
+                consecutive_failures = 0;
+                record(
+                    &latest,
+                    &asset,
+                    Source::Chainlink,
+                    price,
+                    updated_at.saturating_mul(1_000),
+                    heartbeat_secs.saturating_mul(1_000),
+                );
+            }
+            None => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                tracing::warn!(
+                    asset,
+                    consecutive_failures,
+                    "chainlink: all rpc urls failed"
+                );
+            }
+        }
+        tokio::time::sleep(poll_delay(INTERVAL, consecutive_failures, &asset)).await;
     }
 }
 
@@ -79,18 +128,39 @@ async fn eth_call(
         .json(body)
         .send()
         .await
-        .map_err(|e| format!("request failed: {e}"))?;
-    let resp = resp
-        .error_for_status()
-        .map_err(|e| format!("http error: {e}"))?;
-    let rpc: RpcResponse = resp.json().await.map_err(|e| format!("bad body: {e}"))?;
+        .map_err(|error| safe_request_error(&error))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP status {}", resp.status().as_u16()));
+    }
+    let rpc: RpcResponse = resp
+        .json()
+        .await
+        .map_err(|_| "invalid JSON-RPC response".to_owned())?;
     match rpc {
         RpcResponse {
             result: Some(hex), ..
         } => decode_latest_round_data(&hex, decimals)
-            .ok_or_else(|| format!("invalid round data {hex:?}")),
-        RpcResponse { error, .. } => Err(format!("rpc error: {error:?}")),
+            .ok_or_else(|| "invalid Chainlink round data".to_owned()),
+        RpcResponse { error, .. } => Err(match error {
+            Some(_) => "JSON-RPC returned an error".to_owned(),
+            None => "JSON-RPC response is missing a result".to_owned(),
+        }),
     }
+}
+
+fn safe_request_error(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        "request timed out"
+    } else if error.is_connect() {
+        "connection failed"
+    } else if error.is_builder() {
+        "request could not be built"
+    } else if error.is_decode() {
+        "response could not be decoded"
+    } else {
+        "request failed"
+    }
+    .to_owned()
 }
 
 /// Decode and validate latestRoundData(): 5 x 32-byte words — roundId,
@@ -99,7 +169,7 @@ async fn eth_call(
 /// (answeredInRound < roundId).
 fn decode_latest_round_data(hex: &str, decimals: u32) -> Option<(PriceE18, u64)> {
     let hex = hex.strip_prefix("0x")?;
-    if hex.len() < 5 * 64 {
+    if hex.len() != 5 * 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let word = |i: usize| &hex[i * 64..(i + 1) * 64];
@@ -109,17 +179,25 @@ fn decode_latest_round_data(hex: &str, decimals: u32) -> Option<(PriceE18, u64)>
         return None;
     }
     let answer = u128::from_str_radix(&word(1)[32..], 16).ok()?;
-    let updated_at = u64::from_str_radix(&word(3)[48..], 16).ok()?;
+    let updated_at = parse_uint_word(word(3), 8)?.try_into().ok()?;
     if updated_at == 0 {
         return None;
     }
-    // roundId and answeredInRound are uint80; the low 16 bytes hold them.
-    let round_id = u128::from_str_radix(&word(0)[32..], 16).ok()?;
-    let answered_in_round = u128::from_str_radix(&word(4)[32..], 16).ok()?;
+    let round_id = parse_uint_word(word(0), 10)?;
+    let answered_in_round = parse_uint_word(word(4), 10)?;
     if answered_in_round < round_id {
         return None;
     }
     Some((PriceE18::from_scaled(answer, decimals)?, updated_at))
+}
+
+fn parse_uint_word(word: &str, bytes: usize) -> Option<u128> {
+    let digits = bytes.checked_mul(2)?;
+    let value_start = word.len().checked_sub(digits)?;
+    if word[..value_start].bytes().any(|byte| byte != b'0') {
+        return None;
+    }
+    u128::from_str_radix(&word[value_start..], 16).ok()
 }
 
 #[cfg(test)]
@@ -152,6 +230,7 @@ mod tests {
     fn rejects_short_or_garbage() {
         assert!(decode_latest_round_data("0x1234", 8).is_none());
         assert!(decode_latest_round_data(&"zz".repeat(160), 8).is_none());
+        assert!(decode_latest_round_data(&(round(1, 1, 1, 1) + "00"), 8).is_none());
     }
 
     #[test]
@@ -174,5 +253,34 @@ mod tests {
         assert!(decode_latest_round_data(&round(1, 320050000000, 0, 1), 8).is_none());
         // answeredInRound < roundId: answer carried over from an old round.
         assert!(decode_latest_round_data(&round(5, 320050000000, 1718000000, 4), 8).is_none());
+    }
+
+    #[test]
+    fn rejects_values_with_bits_outside_the_declared_abi_width() {
+        let oversized_word = format!("1{}1", "0".repeat(62));
+        let oversized_round_id = format!(
+            "0x{oversized_word}{:064x}{:064x}{:064x}{:064x}",
+            320050000000_u128, 0_u64, 1718000000_u64, 1_u64
+        );
+        assert!(decode_latest_round_data(&oversized_round_id, 8).is_none());
+
+        let oversized_timestamp = format!(
+            "0x{:064x}{:064x}{:064x}{oversized_word}{:064x}",
+            1_u64, 320050000000_u128, 0_u64, 1_u64
+        );
+        assert!(decode_latest_round_data(&oversized_timestamp, 8).is_none());
+    }
+
+    #[tokio::test]
+    async fn request_errors_do_not_render_rpc_credentials() {
+        let endpoint_with_secret = "http://[::1/private-api-key";
+        let error = reqwest::Client::new()
+            .get(endpoint_with_secret)
+            .send()
+            .await
+            .unwrap_err();
+        let rendered = safe_request_error(&error);
+        assert!(!rendered.contains("private-api-key"));
+        assert!(!rendered.contains(endpoint_with_secret));
     }
 }
